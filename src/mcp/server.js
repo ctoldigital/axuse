@@ -56,6 +56,26 @@ function errorContent(json) {
     : [{ type: "text", text: JSON.stringify(json) }];
 }
 
+/** Keep a hybrid-observer fallback reason machine-readable without leaking a
+ * raw exception object into JSON. AxError/plugin-like errors keep their stable
+ * fields; ordinary driver failures are explicitly marked as tree-unavailable.
+ */
+function desktopTreeError(error) {
+  if (error && typeof error.toJSON === "function") return error.toJSON();
+  return {
+    code: "AX_UNAVAILABLE",
+    message: String(error?.message ?? error ?? "Accessibility tree unavailable"),
+    side_effect: "none",
+  };
+}
+
+function filterDesktopSnapshot(snapshot, find) {
+  if (!find || typeof snapshot?.text !== "string") return snapshot;
+  const needle = String(find).toLowerCase();
+  const lines = snapshot.text.split("\n").filter((line) => line.toLowerCase().includes(needle));
+  return { ...snapshot, text: lines.join("\n"), matches: lines.length, filtered: `find:${find}` };
+}
+
 /** `desktop` resolves once (the macOS driver is the one async case). */
 export async function createServer({ controller = new Controller(), desktop, solvers } = {}) {
   // Server mode (display-less Linux host): boot the virtual display EAGERLY,
@@ -81,7 +101,8 @@ export async function createServer({ controller = new Controller(), desktop, sol
   if (axCapable && typeof driver.axCapable === "function") {
     axCapable = await driver.axCapable().catch(() => false);
   }
-  const tools = [...browserTools(), ...desktopTools(!!driver, axCapable), ...solverTools(registry), ...pluginTools(registry)];
+  const axActionsCapable = axCapable && typeof driver.axAction === "function";
+  const tools = [...browserTools(), ...desktopTools(!!driver, axCapable, axActionsCapable), ...solverTools(registry), ...pluginTools(registry)];
 
   // The captcha line only matters once a solver is actually loaded; the
   // ax_solve_captcha description already carries it for the no-plugin case.
@@ -200,6 +221,72 @@ export async function createServer({ controller = new Controller(), desktop, sol
     if (!driver) desktopUnavailable();
     const d = driver;
     switch (tool._op) {
+      case "observe": {
+        let snapshot = null;
+        let treeError = null;
+        let treeUsable = typeof d.axSnapshot === "function";
+        if (treeUsable && typeof d.axCapable === "function") {
+          treeUsable = await d.axCapable().catch(() => false);
+          if (!treeUsable) {
+            treeError = {
+              code: "AX_UNAVAILABLE",
+              message: "No usable desktop accessibility tree is available on this session.",
+              side_effect: "none",
+            };
+          }
+        }
+        if (treeUsable) {
+          try {
+            snapshot = await d.axSnapshot({
+              pid: args.pid,
+              name: args.name,
+              front: args.front,
+              maxNodes: args.max_nodes,
+              maxDepth: args.max_depth,
+            });
+          } catch (error) {
+            treeError = desktopTreeError(error);
+          }
+        }
+        if (snapshot) {
+          let payload = filterDesktopSnapshot({ mode: "accessibility-tree", ...snapshot }, args.find);
+          const content = [{ type: "text", text: JSON.stringify(payload) }];
+          if (args.include_screenshot) {
+            try {
+              const shot = await d.screenshot({
+                x: args.x, y: args.y, w: args.w, h: args.h,
+                budgetBytes: args.budget_bytes, quality: args.quality,
+              });
+              content.push({ type: "image", data: shot.base64, mimeType: shot.mime });
+              payload = { ...payload, screenshot: { bytes: shot.bytes, budget_bytes: shot.budget_bytes, quality: shot.quality } };
+              content[0] = { type: "text", text: JSON.stringify(payload) };
+            } catch (error) {
+              payload = { ...payload, screenshot_error: desktopTreeError(error) };
+              content[0] = { type: "text", text: JSON.stringify(payload) };
+            }
+          }
+          return { content };
+        }
+
+        // The visual path is deliberately automatic: callers get useful
+        // evidence for games, canvases, custom-drawn controls, and apps whose
+        // accessibility bridge is unavailable or hung.
+        const shot = await d.screenshot({
+          x: args.x, y: args.y, w: args.w, h: args.h,
+          budgetBytes: args.budget_bytes, quality: args.quality,
+        });
+        return {
+          content: [
+            { type: "text", text: JSON.stringify({
+              mode: "screenshot-fallback",
+              tree_error: treeError ?? { code: "AX_UNAVAILABLE", message: "No desktop accessibility tree was exposed.", side_effect: "none" },
+              note: "Use coordinates from this screenshot in the driver's screen_info coordinate space; re-observe after any state change.",
+              bytes: shot.bytes, budget_bytes: shot.budget_bytes, quality: shot.quality,
+            }) },
+            { type: "image", data: shot.base64, mimeType: shot.mime },
+          ],
+        };
+      }
       case "screenshot": {
         const shot = await d.screenshot({ x: args.x, y: args.y, w: args.w, h: args.h, budgetBytes: args.budget_bytes, quality: args.quality });
         return {
@@ -211,7 +298,7 @@ export async function createServer({ controller = new Controller(), desktop, sol
       }
       case "screen_info": {
         const info = await d.screenInfo();
-        const note = `${info.note ? `${info.note}; ` : ""}coordinates are in the driver's native units (physical pixels on Windows, macOS global display points on macOS); v1 desktop is coordinate+vision based (no OS AX tree) — prefer ax_* browser tools for web pages.`;
+        const note = `${info.note ? `${info.note}; ` : ""}coordinates are in the driver's native units (physical pixels on Windows, macOS global display points on macOS); use ax_desktop_observe for hybrid tree-first observation, with these coordinate tools as the visual fallback for screens with no tree.`;
         return { content: [{ type: "text", text: JSON.stringify({ ...info, note }) }] };
       }
       case "click": {
@@ -228,14 +315,22 @@ export async function createServer({ controller = new Controller(), desktop, sol
         return { content: [{ type: "text", text: JSON.stringify(await d.windows()) }] };
       case "activate":
         return { content: [{ type: "text", text: JSON.stringify(await d.activate({ title: args.title, hwnd: args.hwnd, pid: args.pid, windowId: args.window_id })) }] };
-      case "ax_snapshot":
-        return { content: [{ type: "text", text: JSON.stringify(await d.axSnapshot({ pid: args.pid, name: args.name, front: args.front, maxNodes: args.max_nodes, maxDepth: args.max_depth })) }] };
+      case "ax_snapshot": {
+        const snap = await d.axSnapshot({ pid: args.pid, name: args.name, front: args.front, maxNodes: args.max_nodes, maxDepth: args.max_depth });
+        const payload = filterDesktopSnapshot(snap, args.find);
+        return { content: [{ type: "text", text: JSON.stringify(payload) }] };
+      }
       case "ax_read":
         return { content: [{ type: "text", text: JSON.stringify(await d.axRead({ ref: args.ref, pid: args.pid, name: args.name, front: args.front })) }] };
       case "ax_click":
         return { content: [{ type: "text", text: JSON.stringify(await d.axClick({ ref: args.ref, pid: args.pid, name: args.name, front: args.front, fallbackToCoords: args.fallback_to_coords })) }] };
       case "ax_set":
         return { content: [{ type: "text", text: JSON.stringify(await d.axSet({ ref: args.ref, value: args.value, pid: args.pid, name: args.name, front: args.front })) }] };
+      case "ax_action":
+        if (typeof d.axAction !== "function") {
+          throw new AxError("COMMAND_REJECTED", "This desktop accessibility driver does not expose semantic actions.", { retry: "never" });
+        }
+        return { content: [{ type: "text", text: JSON.stringify(await d.axAction({ ref: args.ref, action: args.action, pid: args.pid, name: args.name, front: args.front })) }] };
       case "drag":
         return { content: [{ type: "text", text: JSON.stringify(await d.drag({ from: args.from, to: args.to, steps: args.steps, interval_ms: args.interval_ms })) }] };
       default:

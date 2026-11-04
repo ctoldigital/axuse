@@ -77,10 +77,11 @@ test("mcp: handshake, tools/list, tools/call end-to-end", { skip: !hasBrowser },
   const desktopExpected = process.platform === "win32"
     || (process.platform === "darwin" && process.env.AXUSE_ENABLE_MACOS_CUA === "1")
     || linuxDesktopOk;
-  // The AX-structure tools mount ONLY with a structure-first driver
-  // (macOS System Events; Linux AT-SPI). Windows (coordinate driver) must
-  // not advertise them.
-  const axExpected = (process.platform === "darwin" && process.env.AXUSE_ENABLE_MACOS_CUA === "1") || linuxAtspiOk;
+  // The AX-structure tools mount with a structure-first driver (Windows
+  // UIA+MSAA, macOS System Events, Linux AT-SPI).
+  const axExpected = process.platform === "win32"
+    || (process.platform === "darwin" && process.env.AXUSE_ENABLE_MACOS_CUA === "1")
+    || linuxAtspiOk;
 
   // NOTE on stability: this process probes X liveness AND the spawned
   // server probes it independently at startup. Under full-suite parallel
@@ -106,6 +107,7 @@ test("mcp: handshake, tools/list, tools/call end-to-end", { skip: !hasBrowser },
   // respawn, then the assertion below is final.
   if (process.platform === "linux" && process.env.DISPLAY) {
     const disagrees = (desktopExpected !== names.includes("ax_desktop_screenshot"))
+      || (desktopExpected !== names.includes("ax_desktop_observe"))
       || (!!axExpected !== names.includes("ax_desktop_ax_snapshot"));
     if (disagrees) {
       await srv.end();
@@ -121,15 +123,18 @@ test("mcp: handshake, tools/list, tools/call end-to-end", { skip: !hasBrowser },
   assert.ok(names.includes("ax_open_many"));
   if (desktopExpected) {
     assert.ok(names.includes("ax_desktop_screenshot"), "desktop tools mounted (parent probe saw a live display)");
+    assert.ok(names.includes("ax_desktop_observe"), "hybrid desktop observer mounted");
   } else {
     assert.ok(!names.includes("ax_desktop_screenshot"));
+    assert.ok(!names.includes("ax_desktop_observe"));
   }
   if (axExpected) {
     for (const t of ["ax_desktop_ax_snapshot", "ax_desktop_ax_click", "ax_desktop_ax_set", "ax_desktop_ax_read"]) {
       assert.ok(names.includes(t), `${t} mounted with the structure-first driver`);
     }
+    if (process.platform === "win32" || process.platform === "linux") assert.ok(names.includes("ax_desktop_ax_action"));
   } else {
-    for (const t of ["ax_desktop_ax_snapshot", "ax_desktop_ax_click", "ax_desktop_ax_set", "ax_desktop_ax_read"]) {
+    for (const t of ["ax_desktop_ax_snapshot", "ax_desktop_ax_click", "ax_desktop_ax_set", "ax_desktop_ax_read", "ax_desktop_ax_action"]) {
       assert.ok(!names.includes(t), `${t} must not mount without a platform AX layer`);
     }
   }

@@ -166,6 +166,14 @@ export class AtspiClient {
     return { x: tuple[0], y: tuple[1], w: tuple[2], h: tuple[3] };
   }
 
+  /** Request keyboard focus without moving the pointer. Some bridges return
+   * a boolean, older ones return no values; a successful D-Bus call is still
+   * useful evidence for the latter. */
+  async grabFocus(ref) {
+    const out = await this.bus.call(ref[0], ref[1], "org.a11y.atspi.Component", "GrabFocus", "", []);
+    return out.length === 0 ? true : !!out[0];
+  }
+
   /* --------------------------------------------------------------- Action */
   // CAUTION: GetActions is never called internally — GTK's atk-bridge (2.4x)
   // crashes marshalling its a(sss) reply and takes the app's bus connection

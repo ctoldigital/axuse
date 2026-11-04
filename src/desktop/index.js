@@ -7,17 +7,20 @@
  *
  *   - The BROWSER (ax_*) is structure-first: refs, diffed AX snapshots,
  *     trusted input. Use it whenever the target is a web page.
- *   - The DESKTOP (ax_desktop_*) is now ALSO structure-first on macOS:
- *     System Events exposes the platform AX tree (same Accessibility grant
- *     as input synthesis), so ax_desktop_ax_snapshot gives refs, roles,
- *     titles, values and bounds; ax_desktop_ax_click/set/read act on them
- *     (trusted AXPress with a CGEvent coordinate fallback). Coordinates and
- *     screenshots remain the fallback mode for canvas/games — and the only
- *     mode on Windows today.
+ *   - The DESKTOP (ax_desktop_*) is structure-first on ALL platforms:
+ *     macOS reads the System Events AX tree; Linux reads the AT-SPI tree
+ *     over axuse's zero-dependency D-Bus client; Windows reads the UIA
+ *     tree through the managed UIA client with a CacheRequest (batched
+ *     cross-process property reads) and enriches MSAA-bridged HWND
+ *     elements (Win32/WinForms) over IDispatch. Coordinates and
+ *     screenshots remain the fallback for canvas/games — screens with no
+ *     tree at all.
  *
  * Driver matrix (fail-closed where permissions are not granted):
- *   - Windows: resident PowerShell + SendInput/GDI driver — verified live
- *     (coordinate+vision; no AX tree yet).
+ *   - Windows: resident PowerShell driver — SendInput/GDI input/capture
+ *     (verified live) PLUS the UIA/MSAA structure layer (ax_snapshot/
+ *     ax_read/ax_click/ax_set; pattern-based headless actions with a
+ *     trusted coordinate fallback).
  *   - macOS:   JXA/CoreGraphics/System Events + screencapture/sips driver;
  *     loads with AXUSE_ENABLE_MACOS_CUA=1; reports TCC failures clearly.
  *     AX-tree ops need the Accessibility grant; capture needs Screen
@@ -27,10 +30,11 @@
  *     capture, EWMH for the window list and activation. Mounts whenever
  *     DISPLAY is set (verified on Xorg 1.21 / Ubuntu 22.04+ and Xvfb);
  *     native Wayland sessions without XWayland fail typed with guidance.
- *     Coordinate+vision mode, like Windows — no AT-SPI AX tree in v1.
+ *     The AT-SPI layer mounts ax_desktop_ax_* alongside the coordinate
+ *     tools when apps expose a bus.
  *
- * The driver interface is the seam: a Windows UIA driver slots in behind
- * the same tools without touching the contract.
+ * The driver interface is the seam: every platform implements the same op
+ * surface behind the same tools.
  */
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -38,6 +42,7 @@ import { join, dirname } from "node:path";
 import { AxError, Codes } from "../core/errors.js";
 import { KEYS, MOD, parseCombo } from "../core/actuate.js";
 import { DEFAULT_BUDGET_BYTES } from "../core/screenshot.js";
+import { axBudget, axRefToPath, axRenderTree } from "./axrefs.js";
 
 const PS1 = join(dirname(fileURLToPath(import.meta.url)), "windows.ps1");
 const OP_TIMEOUT_MS = 15_000;
@@ -201,8 +206,8 @@ class WindowsDriver {
   }
 
   async type(text) {
-    await this.check(this.op({ op: "key_text", text: String(text) }));
-    return { action_sent: "sent" };
+    const res = await this.check(this.op({ op: "key_text", text: String(text) }));
+    return { action_sent: "sent", via: res.via ?? "unicode" };
   }
 
   async windows() {
@@ -216,6 +221,115 @@ class WindowsDriver {
       throw new AxError(Codes.DESKTOP_OP_FAILED, res.error, { hint: "List windows with ax_desktop_windows and retry with an exact title or hwnd.", retry: "retry" });
     }
     return { activated: true };
+  }
+
+  /* --------------------------------------------------- UIA structure layer */
+
+  /** The UIA client ships with Windows; the layer is always mountable. */
+  async axCapable() {
+    return true;
+  }
+
+  #axError(op, res) {
+    const map = {
+      no_process: () => new AxError(Codes.REF_NOT_FOUND, `no running app matches ${res.want ?? "the request"}`,
+        { hint: "List windows with ax_desktop_windows, or use front:true for the active app.", retry: "reobserve" }),
+      unresponsive: () => new AxError(Codes.DESKTOP_OP_FAILED, `target window is not responding: ${res.want ?? ""}`,
+        { hint: "The app's window thread is not dispatching messages — wait for it, then retry.", retry: "retry" }),
+      stale_path: () => new AxError(Codes.REF_NOT_FOUND, `ref no longer resolves (the UI changed)`,
+        { hint: "The UI changed under you — take a fresh ax_desktop_ax_snapshot.", retry: "reobserve" }),
+      not_writable: () => new AxError(Codes.COMMAND_REJECTED, `element is not writable (${(res.detail ?? "").slice(0, 140)})`,
+        { hint: "Text fields are writable; for others use ax_desktop_ax_click.", retry: "never" }),
+      not_clickable: () => new AxError(Codes.DESKTOP_OP_FAILED, `element exposes no affordance (${(res.detail ?? "").slice(0, 140)})`,
+        { hint: "Use ax_read to inspect the element, or click its coordinates with ax_desktop_click.", retry: "never" }),
+      action_unavailable: () => new AxError(Codes.COMMAND_REJECTED, `element does not expose the requested semantic action (${(res.detail ?? "").slice(0, 140)})`,
+        { hint: "Use ax_read to inspect the element's available actions, or use the screenshot/coordinate fallback.", retry: "never" }),
+      postcondition_failed: () => new AxError(Codes.DESKTOP_OP_FAILED, `semantic action was sent but its postcondition was not observed (${(res.detail ?? "").slice(0, 160)})`,
+        { hint: "Re-read the element and retry only after confirming its current state.", retry: "retry", sideEffect: "uncertain" }),
+      uia_failed: () => new AxError(Codes.DESKTOP_OP_FAILED, `UIA call failed: ${(res.detail ?? res.error ?? "").slice(0, 200)}`, { retry: "retry" }),
+    };
+    return (map[res.error] ?? map.uia_failed)();
+  }
+
+  async #axOp(op, payload, timeoutMs = 25_000) {
+    const res = await this.op({ op, ...payload }, timeoutMs);
+    if (!res || res.ok === false) throw this.#axError(op, res ?? {});
+    return res;
+  }
+
+  #axTarget({ pid, name, front }) {
+    return { pid, name, front: front ?? (!pid && !name) };
+  }
+
+  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10 } = {}) {
+    if (!Number.isFinite(Number(pid)) && !name && front !== true) {
+      throw new AxError(Codes.COMMAND_REJECTED, "ax_snapshot: one of pid, name, or front=true is required", { retry: "never" });
+    }
+    // Cold start pays Add-Type of the UIA assemblies; big trees pay the walk.
+    const nodeBudget = axBudget(maxNodes, 250);
+    const depthBudget = axBudget(maxDepth, 10, { min: 0, max: 50 });
+    const res = await this.#axOp("ax_snapshot", { ...this.#axTarget({ pid, name, front }), max_nodes: nodeBudget, max_depth: depthBudget }, 90_000);
+    const nodes = Array.isArray(res.nodes) ? res.nodes : [];
+    const { text, byRef } = axRenderTree(nodes);
+    return {
+      app: res.app, pid: res.pid, window_count: res.window_count,
+      nodes: nodes.length,
+      truncated_children: res.truncated_children || 0,
+      hit_max_nodes: !!res.hit_max_nodes,
+      hit_max_depth: !!res.hit_max_depth,
+      complete: !(res.truncated_children || res.hit_max_nodes || res.hit_max_depth),
+      text,
+      refs: byRef.size,
+      note: "refs are live-re-resolved at action time; bounds are physical screen pixels; UIA/MSAA structure layer",
+    };
+  }
+
+  async axRead({ ref, pid, name, front } = {}) {
+    const path = axRefToPath(ref);
+    if (!path) throw new AxError(Codes.COMMAND_REJECTED, `ax_read: malformed ref "${ref}"`, { retry: "never" });
+    const res = await this.#axOp("ax_read", { ...this.#axTarget({ pid, name, front }), path });
+    return { app: res.app, pid: res.pid, ref, ...res.element };
+  }
+
+  async axClick({ ref, pid, name, front, fallbackToCoords = true } = {}) {
+    const path = axRefToPath(ref);
+    if (!path) throw new AxError(Codes.COMMAND_REJECTED, `ax_click: malformed ref "${ref}"`, { retry: "never" });
+    const res = await this.#axOp("ax_click", { ...this.#axTarget({ pid, name, front }), path, fallback_to_coords: fallbackToCoords !== false });
+    const out = { action_sent: "sent", via: res.via, ref };
+    if (Array.isArray(res.center)) out.clicked = { x: res.center[0], y: res.center[1] };
+    return out;
+  }
+
+  async axSet({ ref, value, pid, name, front } = {}) {
+    if (value === undefined || value === null) {
+      throw new AxError(Codes.COMMAND_REJECTED, "ax_set: value is required", { retry: "never" });
+    }
+    const path = axRefToPath(ref);
+    if (!path) throw new AxError(Codes.COMMAND_REJECTED, `ax_set: malformed ref "${ref}"`, { retry: "never" });
+    const res = await this.#axOp("ax_set", { ...this.#axTarget({ pid, name, front }), path, value: String(value) });
+    return { action_sent: "sent", ref, set: res.set, readBack: res.readBack, verified: !!res.verified, via: res.via,
+      ...(res.verified ? {} : { note: "read-back mismatch reported, never assumed" }) };
+  }
+
+  /** Semantic actions are idempotent where a desired state is supplied and
+   * always return the native postcondition evidence instead of treating a
+   * dispatched pattern call as proof that the UI changed. */
+  async axAction({ ref, action, pid, name, front } = {}) {
+    const allowed = new Set(["focus", "clear", "toggle", "check", "uncheck", "select", "expand", "collapse", "scroll_to"]);
+    if (!allowed.has(action)) {
+      throw new AxError(Codes.COMMAND_REJECTED, `ax_action: unsupported action ${JSON.stringify(action)}`, { retry: "never" });
+    }
+    const path = axRefToPath(ref);
+    if (!path) throw new AxError(Codes.COMMAND_REJECTED, `ax_action: malformed ref "${ref}"`, { retry: "never" });
+    const res = await this.#axOp("ax_action", { ...this.#axTarget({ pid, name, front }), path, action });
+    const { ok: _ok, ...facts } = res;
+    return {
+      action_sent: res.satisfied ? "not_needed" : "sent",
+      disposition: res.satisfied ? "satisfied_without_delivery" : (res.verified === false ? "delivered_unverified" : "delivered_verified"),
+      ref,
+      action,
+      ...facts,
+    };
   }
 
   /** Combo press ("ctrl+s") mapped through the shared KEYS table. */

@@ -93,15 +93,19 @@ Accessibility grant) mirrors the browser discipline:
 
 1. **`ax_desktop_windows`** → pick the target app (rows carry pid + bounds;
    frontmost first).
-2. **`ax_desktop_ax_snapshot {pid|name|front}`** → the app's accessibility
+2. **`ax_desktop_observe {pid|name|front}`** → the hybrid observer: it tries the
+   app's accessibility tree first and automatically returns a budgeted
+   screenshot when the tree is absent/unreadable. Set `include_screenshot:true`
+   when a visual cross-check is useful.
+3. **`ax_desktop_ax_snapshot {pid|name|front}`** → the app's accessibility
    tree with roles, titles, values, bounds, and live refs — the desktop twin
    of `ax_observe`. Budgeted (truncation is reported as facts).
-3. **Act on refs, not pixels**: `ax_desktop_ax_click {ref}` (trusted AXPress;
+4. **Act on refs, not pixels**: `ax_desktop_ax_click {ref}` (trusted AXPress;
    automatic coordinate fallback when an app refuses), `ax_desktop_ax_set
    {ref, value}` (writable text fields, read-back verified), and
    `ax_desktop_ax_read {ref}` for fresh facts. Stale refs fail typed
    `REF_NOT_FOUND` with a reobserve hint — same vocabulary as the browser.
-4. Coordinates + screenshots (`ax_desktop_click`, `ax_desktop_screenshot`)
+5. Coordinates + screenshots (`ax_desktop_click`, `ax_desktop_screenshot`)
    remain the fallback for canvas/games — the same "structure before
    pixels" rule as the browser side.
 
@@ -141,9 +145,17 @@ the tabs axuse created — never your browser.
 
 ## Desktop (computer use)
 
-`ax_desktop_*` tools exist on **Windows** (SendInput + GDI capture, physical
-pixels — get bounds from `ax_desktop_screen_info`/`ax_desktop_windows`).
-Verified live.
+`ax_desktop_*` tools exist on **Windows**, verified live. Structure-first
+through **UIA + MSAA**: `ax_desktop_ax_snapshot` reads the accessibility
+tree as text (roles, names, values, bounds, live refs — Win32/WinForms
+elements are enriched through the MSAA bridge), and `ax_desktop_ax_click /
+ax_set / ax_read` act headlessly via UIA patterns, MSAA default actions and
+WM_SETTEXT for classic EDIT controls — no pointer movement, no focus theft,
+with a one-click trusted coordinate fallback when an app refuses programmatic
+action. The legacy coordinate+capture tools (SendInput + GDI, physical
+pixels — bounds from `ax_desktop_screen_info`/`ax_desktop_windows`) remain
+for screens with no tree, and `ax_desktop_type` pastes 40+ character text
+through the clipboard as one ctrl+v gesture.
 
 **Linux** mounts the same tools automatically on X11/XWayland sessions
 (`DISPLAY` set): XTEST input, GetImage JPEG capture, EWMH window list and
@@ -166,8 +178,19 @@ System Settings → Privacy & Security, then use `node src/cli.js doctor` before
 desktop actions. Coordinates are macOS global display points; desktop JPEGs
 are resized to those point dimensions for direct coordinate mapping.
 
-v1 desktop is coordinate+vision based (no OS accessibility tree): use it only
-for apps the browser tools cannot reach. Prefer `ax_*` for anything web.
+Desktop is structure-first like the browser tools: read the app's OS
+accessibility tree with `ax_desktop_observe` / `ax_desktop_ax_snapshot` (UIA +
+MSAA on Windows, System Events on macOS, AT-SPI on Linux), act on refs with
+`ax_desktop_ax_click` / `ax_set` / `ax_read` — headless pattern-based
+actions where possible, one trusted coordinate click as fallback. The
+Windows UIA/MSAA and Linux AT-SPI drivers also expose
+`ax_desktop_ax_action` for idempotent state actions (`check`, `uncheck`,
+`toggle`, `expand`, `collapse`, `focus`, `clear`, `select`); results include
+postcondition evidence and never claim a state change from dispatch alone. The
+coordinate + screenshot tools (`ax_desktop_click`, `ax_desktop_screenshot`,
+…) remain the fallback for canvas, games and screens with no tree; the
+hybrid observer selects that path automatically. Prefer `ax_*` for anything
+web.
 
 ## Anti-patterns
 

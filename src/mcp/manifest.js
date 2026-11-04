@@ -83,13 +83,37 @@ export function browserTools() {
 
 /** Desktop tools — only when a driver exists for this platform.
  *  AX-structure tools mount additionally when the driver exposes the
- *  AX layer (macOS System Events today). */
-export function desktopTools(driverAvailable, axCapable = false) {
+ *  AX layer (Windows UIA+MSAA, macOS System Events, Linux AT-SPI). */
+export function desktopTools(driverAvailable, axCapable = false, axActionsCapable = false) {
   if (!driverAvailable) return [];
   const tools = [
     {
+      name: "ax_desktop_observe",
+      description: "HYBRID desktop observation: try the native accessibility tree first (UIA + MSAA on Windows, System Events on macOS, AT-SPI on Linux), returning compact text and live refs; if the tree is unavailable or unreadable, automatically return a budgeted JPEG screenshot with an explicit screenshot-fallback mode. Set include_screenshot:true to attach a visual cross-check even when the tree succeeds. Use this as the first desktop observation call.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          pid: { type: "number", description: "Target process id (most robust when known)." },
+          name: { type: "string", description: "Target application name." },
+          front: { type: "boolean", description: "Observe the frontmost app (default when pid/name are absent)." },
+          max_nodes: { type: "number", minimum: 1, maximum: 2000, description: "Accessibility node budget (default 250)." },
+          max_depth: { type: "number", minimum: 0, maximum: 50, description: "Accessibility depth budget (default 10)." },
+          find: { type: "string", description: "Return only tree lines containing this text (case-insensitive)." },
+          include_screenshot: { type: "boolean", description: "Attach a budgeted screenshot as a visual cross-check when the tree succeeds (default false)." },
+          x: { type: "number", description: "Screenshot crop left in screen_info coordinates (fallback or include_screenshot)." },
+          y: { type: "number", description: "Screenshot crop top in screen_info coordinates." },
+          w: { type: "number", description: "Screenshot crop width." },
+          h: { type: "number", description: "Screenshot crop height." },
+          budget_bytes: { type: "number", description: "Screenshot byte budget (default 200000)." },
+          quality: { type: "number", minimum: 1, maximum: 100, description: "JPEG quality 1-100 (default 80)." },
+        },
+        additionalProperties: false,
+      },
+      _op: "observe",
+    },
+    {
       name: "ax_desktop_screenshot",
-      description: "Budgeted JPEG screenshot of the active display layout or a region. Use the coordinate space reported by ax_desktop_screen_info (physical pixels on Windows, display points on macOS). Desktop tools are coordinate+vision based — prefer the ax_* browser tools whenever the target is a web page.",
+      description: "Budgeted JPEG screenshot of the active display layout or a region. Use the coordinate space reported by ax_desktop_screen_info (physical pixels on Windows, display points on macOS). Prefer the structure-first ax_desktop_ax_snapshot whenever the app exposes a tree; this is the fallback for canvas/games and screens with no tree.",
       inputSchema: {
         type: "object",
         properties: {
@@ -127,7 +151,7 @@ export function desktopTools(driverAvailable, axCapable = false) {
     },
     {
       name: "ax_desktop_type",
-      description: "Type Unicode text at the caret through trusted OS input. Focus the target first (ax_desktop_click).",
+      description: "Type Unicode text at the caret through trusted OS input (focus the target first, e.g. ax_desktop_ax_click on a text field). Text of 40+ characters is pasted through the clipboard as one ctrl+v gesture (result reports via) — far faster than per-character typing.",
       inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
       _op: "type",
     },
@@ -181,26 +205,27 @@ export function desktopTools(driverAvailable, axCapable = false) {
     },
     ...((axCapable) ? [{
       name: "ax_desktop_ax_snapshot",
-      description: "STRUCTURE-FIRST desktop snapshot (macOS System Events / Linux AT-SPI): the app's accessibility tree with roles, titles, values, bounds, and live refs — the desktop twin of ax_observe. Pick the app by pid (from ax_desktop_windows), exact name, or front:true for the active app. Budgeted (250 nodes / depth 10 defaults; truncation reported as facts). Refs re-resolve at action time; act with ax_desktop_ax_click / set / read.",
+      description: "STRUCTURE-FIRST desktop snapshot (Windows UIA + MSAA / macOS System Events / Linux AT-SPI): the app's accessibility tree as text with roles, titles, values, bounds and live refs — the desktop twin of ax_observe. Pick the app by pid (from ax_desktop_windows), exact name, or front:true for the active app. Budgeted (250 nodes / depth 10 defaults; truncation reported as facts). Refs re-resolve live at action time; act with ax_desktop_ax_click / set / read. Pass find:\"text\" to return only matching lines.",
       inputSchema: {
         type: "object",
         properties: {
           pid: { type: "number", description: "Target process id (most robust)." },
           name: { type: "string", description: "Exact application name." },
           front: { type: "boolean", description: "Snapshot the frontmost app (default true when pid/name absent)." },
-          max_nodes: { type: "number", description: "Node budget (default 250)." },
-          max_depth: { type: "number", description: "Depth budget (default 10)." },
+          max_nodes: { type: "number", minimum: 1, maximum: 2000, description: "Node budget (default 250)." },
+          max_depth: { type: "number", minimum: 0, maximum: 50, description: "Depth budget (default 10)." },
+          find: { type: "string", description: "Return only tree lines containing this text (case-insensitive)." },
         },
         additionalProperties: false,
       },
       _op: "ax_snapshot",
     }, {
       name: "ax_desktop_ax_click",
-      description: "Click a native UI element by ref from ax_desktop_ax_snapshot (trusted AXPress via System Events; falls back to a trusted CGEvent click at the element's live center when an app refuses programmatic press). Refs are stale → typed REF_NOT_FOUND with a reobserve hint.",
+      description: "Click a native UI element by ref from ax_desktop_ax_snapshot — headless first: UIA patterns (Invoke/SelectionItem/Toggle/ExpandCollapse) on Windows, AXPress on macOS, AT-SPI actions on Linux, MSAA default action for bridged Win32/WinForms elements; falls back to one trusted OS click at the element's live center when an app refuses programmatic action. Refs are stale → typed REF_NOT_FOUND with a reobserve hint.",
       inputSchema: {
         type: "object",
         properties: {
-          ref: { type: "string", description: "Ref from ax_desktop_ax_snapshot (e.g. ax01.4.2)." },
+          ref: { type: "string", description: "Ref from ax_desktop_ax_snapshot (e.g. ax1.4.2)." },
           pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
           fallback_to_coords: { type: "boolean", description: "Allow the coordinate fallback (default true)." },
         },
@@ -210,7 +235,7 @@ export function desktopTools(driverAvailable, axCapable = false) {
       _op: "ax_click",
     }, {
       name: "ax_desktop_ax_set",
-      description: "Set an AX-writable value (text fields/areas) by ref, verified by read-back — the desktop twin of ax_fill for native apps. Non-writable elements fail typed COMMAND_REJECTED with the element's available actions.",
+      description: "Set a writable value by ref, verified by read-back — the desktop twin of ax_fill for native apps (UIA ValuePattern on Windows, AX value on macOS, EditableText on Linux; WM_SETTEXT for classic EDIT controls). Non-writable elements fail typed COMMAND_REJECTED with the element's available actions.",
       inputSchema: {
         type: "object",
         properties: {
@@ -235,7 +260,21 @@ export function desktopTools(driverAvailable, axCapable = false) {
         additionalProperties: false,
       },
       _op: "ax_read",
-    }] : []),
+    }, ...((axActionsCapable) ? [{
+      name: "ax_desktop_ax_action",
+      description: "Run an idempotent semantic action on a native element by ref: focus, clear, toggle, check, uncheck, select, expand, collapse, or scroll_to. Uses UIA patterns/MSAA state on Windows and AT-SPI actions on Linux, reports the postcondition, and returns satisfied_without_delivery instead of toggling an already-satisfied state. Unsupported actions fail typed, never claim success.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ref: { type: "string" },
+          action: { type: "string", enum: ["focus", "clear", "toggle", "check", "uncheck", "select", "expand", "collapse", "scroll_to"] },
+          pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
+        },
+        required: ["ref", "action"],
+        additionalProperties: false,
+      },
+      _op: "ax_action",
+    }] : [])] : []),
   ];
   return tools;
 }

@@ -7,7 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { getDesktopDriver } from "../src/desktop/index.js";
 import { MacDriver, MACOS_KEY_CODES, parseMacCombo } from "../src/desktop/macos.js";
 
@@ -423,7 +423,7 @@ test("macOS AX snapshot renders a browser-observe-style tree with live refs", as
   assert.match(snap.text, /button "New Note" box=8,8,30x24 \[act\] \[ref=ax1\.1\]/);
   assert.match(snap.text, /textarea "Body" value="hello" box=10,60,600x400 \[act\] \[ref=ax1\.2\]/);
   assert.match(snap.text, / {4}text "hello" box=12,62,40x18 \[ref=ax1\.2\.1\]/);
-  // Ref ↔ path round-trip for every rendered ref (axD<i>.<j>… → <i-1>/<j-1>…).
+  // Ref ↔ path round-trip for every rendered ref (ax1.2.1 → 0/1/0).
   assert.equal(MacDriver.axRefToPath("ax1"), "0");
   assert.equal(MacDriver.axRefToPath("ax1.1"), "0/0");
   assert.equal(MacDriver.axRefToPath("ax1.2"), "0/1");
@@ -526,4 +526,212 @@ test("macOS pointer timing is inserted between events and validated", async () =
   assert.match(calls[2].args.at(-1), /kCGEventLeftMouseUp/);
   await assert.rejects(() => d.click({ x: 1, y: 2, interval_ms: -1 }), (e) => e.code === "COMMAND_REJECTED");
   await assert.rejects(() => d.drag({ from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, steps: 200, interval_ms: 100 }), (e) => e.code === "COMMAND_REJECTED");
+});
+test("Windows pointer timing is passed through, paced and validated", { skip: !isWindows }, async (t) => {
+  // Passive: op() is stubbed so no input is synthesized; timing is asserted
+  // from the recorded op stream and the wall clock the sleeps account for.
+  const d = getDesktopDriver();
+  const calls = [];
+  const realOp = d.op.bind(d);
+  d.op = async (payload) => { calls.push(payload); return { ok: true }; };
+  t.after(() => { d.op = realOp; d.dispose(); });
+
+  await d.click({ x: 4, y: 5, interval_ms: 40 });
+  assert.equal(calls[0].op, "click");
+  assert.equal(calls[0].interval_ms, 40, "click interval_ms reaches the PS driver");
+
+  calls.length = 0;
+  const steps = 8, interval = 25;
+  const t0 = Date.now();
+  await d.drag({ from: { x: 100, y: 100 }, to: { x: 300, y: 200 }, steps, interval_ms: interval });
+  const elapsed = Date.now() - t0;
+  assert.deepEqual(calls.map((c) => c.op), ["move", "down", ...Array(steps).fill("move"), "up"]);
+  // 9 sleeps (after press + after each move) ≥ 8 × 25ms; sloppy-timer margin.
+  assert.ok(elapsed >= steps * interval, `drag elapsed ${elapsed}ms, expected ≥ ${steps * interval}ms of pacing`);
+
+  await assert.rejects(() => d.click({ x: 1, y: 2, interval_ms: -1 }), (e) => e.code === "COMMAND_REJECTED");
+  await assert.rejects(() => d.click({ x: 1, y: 2, interval_ms: 1001 }), (e) => e.code === "COMMAND_REJECTED");
+  await assert.rejects(() => d.drag({ from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, steps: 0 }), (e) => e.code === "COMMAND_REJECTED");
+  await assert.rejects(() => d.drag({ from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, steps: 201 }), (e) => e.code === "COMMAND_REJECTED");
+  await assert.rejects(() => d.drag({ from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, steps: 200, interval_ms: 100 }), (e) => e.code === "COMMAND_REJECTED");
+});
+
+test("Windows type reports its fast clipboard path", { skip: !isWindows }, async (t) => {
+  const d = getDesktopDriver();
+  const calls = [];
+  const realOp = d.op.bind(d);
+  d.op = async (payload) => {
+    calls.push(payload);
+    return { ok: true, via: payload.text.length >= 40 ? "clipboard-paste" : "unicode" };
+  };
+  t.after(() => { d.op = realOp; d.dispose(); });
+
+  assert.equal((await d.type("short")).via, "unicode");
+  assert.equal((await d.type("x".repeat(40))).via, "clipboard-paste");
+  assert.deepEqual(calls.map((x) => x.text.length), [5, 40]);
+});
+
+/* ------------------------------------------- Windows AX layer (live, headless) */
+//
+// A real WinForms form (TextBox + Button + Label + CheckBox) is spawned in
+// its own STA PowerShell process as the target app. The MSAA bridge makes
+// it the hard case — the managed UIA client sees only Pane wrappers — so
+// these tests prove the UIA+MSAA hybrid end to end. Every action is
+// headless (patterns / MSAA default action / WM_SETTEXT): no pointer moves,
+// no keys are sent, and the checkbox state is only read, never toggled in
+// the passive lane.
+
+const WINFORMS_TARGET = `
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'TITLE'
+$f.Width = 340; $f.Height = 180
+$t = New-Object System.Windows.Forms.TextBox
+$t.Left = 10; $t.Top = 10; $t.Width = 300
+$b = New-Object System.Windows.Forms.Button
+$b.Text = 'go'; $b.Left = 10; $b.Top = 50
+$l = New-Object System.Windows.Forms.Label
+$l.Text = 'idle'; $l.Left = 100; $l.Top = 55
+$c = New-Object System.Windows.Forms.CheckBox
+$c.Text = 'check me'; $c.Left = 10; $c.Top = 90
+$b.Add_Click({ $l.Text = 'clicked-' + $t.Text })
+$f.Controls.AddRange(@($t, $b, $l, $c))
+[System.Windows.Forms.Application]::Run($f)
+`;
+
+/** Spawn the WinForms target; resolves when ax_snapshot can see its tree. */
+async function spawnWinFormsTarget(title) {
+  const { spawn } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const file = join(tmpdir(), `axuse-uia-target-${process.pid}-${Date.now()}.ps1`);
+  writeFileSync(file, WINFORMS_TARGET.replace("TITLE", title), "utf8");
+  const proc = spawn("powershell", ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", file], { stdio: "ignore" });
+  const d = getDesktopDriver();
+  const deadline = Date.now() + 20_000;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const snap = await d.axSnapshot({ pid: proc.pid });
+      if (snap.nodes >= 6) {
+        return {
+          pid: proc.pid,
+          driver: d,
+          snap,
+          dispose() {
+            try { process.kill(proc.pid); } catch {}
+            try { unlinkSync(file); } catch {}
+          },
+        };
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  try { proc.kill(); } catch {}
+  try { unlinkSync(file); } catch {}
+  throw new Error(`WinForms target never became snapshot-able (last: ${lastErr?.message ?? "none"})`);
+}
+
+test("Windows ax_snapshot: UIA+MSAA tree with real roles and live refs", { skip: !isWindows }, async (t) => {
+  const d = getDesktopDriver();
+  t.after(() => d.dispose());
+  const target = await spawnWinFormsTarget("axuse-uia-test");
+  t.after(() => target.dispose());
+  const snap = target.snap;
+  assert.ok(snap.nodes >= 6, `tree has ${snap.nodes} nodes`);
+  assert.ok(snap.refs >= 6);
+  assert.match(snap.text, /window "axuse-uia-test"/);
+  // MSAA enrichment mapped the Pane wrappers to real roles with affordances.
+  assert.match(snap.text, /textfield \[act\]/);
+  assert.match(snap.text, /button "go" \[act\]/);
+  assert.match(snap.text, /checkbox "check me" \[act\]/);
+  for (const m of snap.text.matchAll(/\[ref=(ax[0-9.]+)\]/g)) {
+    assert.ok(/^(ax\d+(\.\d+)*)$/.test(m[1]), `ref ${m[1]} is path-encoded`);
+  }
+  // Warm walk is fast (the cold call pays the one-time assembly load).
+  const t0 = Date.now();
+  const again = await d.axSnapshot({ pid: target.pid });
+  assert.ok(Date.now() - t0 < 2000, `warm snapshot took ${Date.now() - t0}ms`);
+  assert.equal(again.nodes, snap.nodes, "stable tree");
+});
+
+test("Windows ax_set → ax_click → ax_read: headless flow with verified effects", { skip: !isWindows }, async (t) => {
+  const d = getDesktopDriver();
+  t.after(() => d.dispose());
+  const target = await spawnWinFormsTarget("axuse-uia-flow");
+  t.after(() => target.dispose());
+  const refOf = (re, text = target.snap.text) => text.split("\n").find((l) => re.test(l))?.match(/\[ref=(ax[\d.]+)\]/)?.[1];
+  const edit = refOf(/textfield \[act\]/);
+  const go = refOf(/button "go"/);
+  const label = refOf(/"idle"/);
+  assert.ok(edit && go && label, `refs found (edit=${edit} go=${go} label=${label})`);
+  // 1. Set the textbox through UIA ValuePattern or the EDIT-class fallback,
+  //    verified by read-back. WinForms exposes either shape depending on the
+  //    host's UIA/MSAA proxy state.
+  const set = await d.axSet({ ref: edit, value: "structured", pid: target.pid });
+  assert.equal(set.verified, true, `read-back "${set.readBack}"`);
+  assert.ok(["ValuePattern", "WM_SETTEXT"].includes(set.via), `set via ${set.via}`);
+  // 2. Click the button headlessly — pattern/MSAA action, never a mouse move.
+  const click = await d.axClick({ ref: go, pid: target.pid });
+  assert.equal(click.action_sent, "sent");
+  assert.ok(
+    ["InvokePattern", "SelectionItemPattern", "TogglePattern", "ExpandCollapsePattern"].includes(click.via)
+      || /^msaa:/.test(click.via),
+    `clicked headlessly via ${click.via}`,
+  );
+  assert.equal(click.clicked, undefined, "no coordinates were used");
+  // 3. The label proves the click really ran the app's handler.
+  await new Promise((r) => setTimeout(r, 300));
+  const labelRow = await d.axRead({ ref: label, pid: target.pid });
+  assert.equal(labelRow.title, "clicked-structured");
+  assert.equal(labelRow.role, "text", "MSAA role enrichment in live reads");
+});
+
+test("Windows ax_action: semantic actions are idempotent and postconditioned", { skip: !isWindows }, async (t) => {
+  const d = getDesktopDriver();
+  t.after(() => d.dispose());
+  const target = await spawnWinFormsTarget("axuse-uia-actions");
+  t.after(() => target.dispose());
+  const refOf = (re) => target.snap.text.split("\n").find((l) => re.test(l))?.match(/\[ref=(ax[\d.]+)\]/)?.[1];
+  const edit = refOf(/textfield \[act\]/);
+  const check = refOf(/checkbox "check me"/);
+  assert.ok(edit && check, `semantic refs found (edit=${edit} check=${check})`);
+
+  const cleared = await d.axAction({ ref: edit, action: "clear", pid: target.pid });
+  assert.equal(cleared.verified, true);
+  assert.equal(cleared.action, "clear");
+
+  const checked = await d.axAction({ ref: check, action: "check", pid: target.pid });
+  assert.equal(checked.verified, true);
+  assert.equal(checked.state_after, 1);
+  const alreadyChecked = await d.axAction({ ref: check, action: "check", pid: target.pid });
+  assert.equal(alreadyChecked.action_sent, "not_needed");
+  assert.equal(alreadyChecked.satisfied, true);
+  const unchecked = await d.axAction({ ref: check, action: "uncheck", pid: target.pid });
+  assert.equal(unchecked.verified, true);
+  assert.equal(unchecked.state_after, 0);
+});
+
+test("Windows ax layer: typed errors and budget facts", { skip: !isWindows }, async (t) => {
+  const d = getDesktopDriver();
+  t.after(() => d.dispose());
+  const target = await spawnWinFormsTarget("axuse-uia-errs");
+  t.after(() => target.dispose());
+  // Stale ref: a path that walks past the tree's real depth.
+  await assert.rejects(
+    () => d.axClick({ ref: "ax1.1.9.9.9", pid: target.pid }),
+    (e) => e.code === "REF_NOT_FOUND" && e.retry === "reobserve",
+  );
+  await assert.rejects(() => d.axRead({ ref: "nope", pid: target.pid }), (e) => e.code === "COMMAND_REJECTED");
+  await assert.rejects(
+    () => d.axSnapshot({ pid: 999999 }),
+    (e) => e.code === "REF_NOT_FOUND" && /999999/.test(e.message) === true,
+  );
+  await assert.rejects(() => d.axSnapshot({}), (e) => e.code === "COMMAND_REJECTED");
+  // Node budget is honored and reported as facts, not truncation lies.
+  const capped = await d.axSnapshot({ pid: target.pid, maxNodes: 4 });
+  assert.equal(capped.nodes, 4);
+  assert.equal(capped.hit_max_nodes, true);
 });

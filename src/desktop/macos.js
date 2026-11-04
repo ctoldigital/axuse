@@ -21,6 +21,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AxError, Codes } from "../core/errors.js";
 import { DEFAULT_BUDGET_BYTES } from "../core/screenshot.js";
+import { axBudget, axRefToPath, axRenderTree } from "./axrefs.js";
+
+export { axRenderTree };
 
 const COMMAND_TIMEOUT_MS = 15_000;
 /** Probe results are cached briefly: a screenshot used to cost four process
@@ -467,32 +470,9 @@ const AX_ROLE_NAMES = {
   AXMenuBar: "menubar", AXMenuBarItem: "menubaritem", AXSplitGroup: "splitter",
 };
 
-function axRef(path) {
-  // "0/1/0" → "ax1.2.1": 1-based indices only. Paths are unique, so no
-  // depth prefix is needed (a concatenated prefix made refs ambiguous).
-  return `ax${path.split("/").map((n) => String(Number(n) + 1)).join(".")}`;
-}
-
-/** Render the flat node array as browser-observe-style indented text. */
-export function axRenderTree(nodes) {
-  const lines = [];
-  const byRef = new Map();
-  const walk = (idx, indent) => {
-    const n = nodes[idx];
-    if (!n) return;
-    const ref = axRef(n.path);
-    byRef.set(ref, n);
-    const role = AX_ROLE_NAMES[n.role] ?? String(n.role ?? "element").replace(/^AX/, "").toLowerCase();
-    const bits = [];
-    if (n.title) bits.push(`"${n.title}"`);
-    if (n.value != null && n.value !== "" && n.value !== n.title) bits.push(`value=${JSON.stringify(String(n.value).slice(0, 60))}`);
-    if (n.enabled === false) bits.push("disabled");
-    if (n.w != null && n.h != null && n.x != null && n.y != null) bits.push(`box=${Math.round(n.x)},${Math.round(n.y)},${Math.round(n.w)}x${Math.round(n.h)}`);
-    lines.push(`${"  ".repeat(indent)}${role}${bits.length ? ` ${bits.join(" ")}` : ""}${["button", "checkbox", "radio", "menuitem", "textfield", "textarea", "popup", "tab", "link"].includes(role) ? " [act]" : ""} [ref=${ref}]`);
-    for (let i = 0; i < nodes.length; i++) if (nodes[i]?.p === idx) walk(i, indent + 1);
-  };
-  for (let i = 0; i < nodes.length; i++) if (nodes[i]?.p == null) walk(i, 0);
-  return { text: lines.join("\n"), byRef };
+/** macOS renders through the shared renderer with its AX role vocabulary. */
+function renderAxTree(nodes) {
+  return axRenderTree(nodes, AX_ROLE_NAMES);
 }
 
 const WINDOWS_SCRIPT = `  (function () {
@@ -932,14 +912,14 @@ export class MacDriver {
   /* ------------------------------------------------------------ AX layer */
 
   /** Structure-first snapshot of one app's AX tree (browser-observe style).
-   *  Refs are path-encoded (axD<i>.<j>…) and re-resolved LIVE by the act
+   *  Refs are path-encoded (ax1.<j>…) and re-resolved LIVE by the act
    *  ops — the same discipline as browser refs. */
   async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10 } = {}) {
     if (!Number.isFinite(Number(pid)) && !name && front !== true) {
       throw new AxError(Codes.COMMAND_REJECTED, "ax_snapshot: one of pid, name, or front=true is required", { retry: "never" });
     }
     const useFront = front ?? (!pid && !name);
-    const out = parseJson(await this.jxa(axScript(AX_SNAPSHOT_SCRIPT, { pid, name, front: useFront, maxNodes, maxDepth })), "ax_snapshot");
+    const out = parseJson(await this.jxa(axScript(AX_SNAPSHOT_SCRIPT, { pid, name, front: useFront, maxNodes: axBudget(maxNodes, 250), maxDepth: axBudget(maxDepth, 10, { min: 0, max: 50 }) })), "ax_snapshot");
     if (out.error === "no_process") {
       throw new AxError(Codes.REF_NOT_FOUND, `no running app matches ${out.want}`,
         { hint: "List apps with ax_desktop_windows, or use front:true for the active app.", retry: "reobserve" });
@@ -949,26 +929,24 @@ export class MacDriver {
         { hint: PERMISSION_HINT, retry: "retry" });
     }
     const nodes = Array.isArray(out.nodes) ? out.nodes : [];
-    const { text, byRef } = axRenderTree(nodes);
+    const { text, byRef } = renderAxTree(nodes);
     return {
       app: out.app, pid: out.pid, window_count: out.window_count,
       nodes: nodes.length,
       truncated_children: out.truncated_children || 0,
       hit_max_nodes: !!out.hit_max_nodes,
       hit_max_depth: !!out.hit_max_depth,
+      complete: !(out.truncated_children || out.hit_max_nodes || out.hit_max_depth),
       text,
       refs: [...byRef.keys()].length,
       note: "refs are live-re-resolved at action time; bounds are in macOS global display points",
     };
   }
 
-  /** Decode an ax ref back to a tree path ("ax1.2.1" → "0/1/0"). */
+  /** Decode an ax ref back to a tree path ("ax1.2.1" → "0/1/0"). Shared
+   *  implementation — kept as a static for call-site compatibility. */
   static axRefToPath(ref) {
-    const m = /^ax(\d+(?:\.\d+)*)$/.exec(String(ref ?? "").trim());
-    if (!m) return null;
-    const parts = m[1].split(".").map((n) => Number(n) - 1);
-    if (parts.some((n) => !Number.isInteger(n) || n < 0)) return null;
-    return parts.join("/");
+    return axRefToPath(ref);
   }
 
   _axTarget({ pid, name, front = true } = {}) {

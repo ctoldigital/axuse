@@ -20,6 +20,18 @@ agent, paste the [install prompt](https://ax-use.com/install.md) and the
 agent sets axuse up for you. See the
 [non-developer guide](docs/non-developer-onboarding.md).
 
+## Computer use
+
+Your agent drives desktop apps through the same structure-first interface as
+browser use: Windows UIA + MSAA, macOS System Events, and Linux AT-SPI, with
+coordinate and screenshot fallback for apps that expose no usable tree.
+
+- **Why it is better:** refs are re-resolved live at action time; headless
+  semantic actions are preferred, with one trusted coordinate click only when
+  needed. Long text uses the clipboard path where supported.
+- **Get started:** enable the platform desktop driver, then use the
+  [desktop tool surface](#tool-surface).
+
 ## Proven in production
 
 axuse is maintained by **CTOL Digital Solutions**
@@ -221,10 +233,15 @@ src/core/ — the state owner (Codex native-host / ZCode host pattern)
         │   duck-typed onto the same command contract
         ▼
 src/desktop/ — computer use (driver matrix)
-   ├─ Windows: resident PowerShell + SendInput/GDI, DPI-aware — VERIFIED
+   ├─ Windows: resident PowerShell + SendInput/GDI, DPI-aware — VERIFIED —
+   │           plus the UIA+MSAA structure layer (ax_desktop_ax_*): cached
+   │           UIA walks, MSAA-enriched Win32/WinForms roles, headless
+   │           pattern actions, WM_SETTEXT sets, clipboard-paste typing
    ├─ macOS:   JXA/CoreGraphics + System Events + screencapture/sips,
-   │           display-point coordinates, env-gated with TCC diagnostics
-   └─ (the driver interface is the seam for a real AX/UIA tree driver)
+   │           display-point coordinates, env-gated with TCC diagnostics,
+   │           System Events AX tree for the ax_desktop_ax_* tools
+   └─ Linux:   X11/XWayland + AT-SPI (own zero-dep D-Bus client) for the
+               same ax_desktop_ax_* surface
 ```
 
 ### The patterns, and where each one comes from
@@ -266,8 +283,26 @@ The ones that save the most steps:
 `AXUSE_ENABLE_MACOS_CUA=1` and host Accessibility/Screen Recording grants.
 Linux: automatic on X11/XWayland sessions with `DISPLAY` set):
 `ax_desktop_screenshot`, `ax_desktop_screen_info`,
+`ax_desktop_observe`,
 `ax_desktop_click`, `ax_desktop_type`, `ax_desktop_press`, `ax_desktop_scroll`,
 `ax_desktop_windows`, `ax_desktop_activate`, `ax_desktop_drag`.
+
+**Desktop structure layer** (`ax_desktop_ax_*` — mounts wherever the
+platform tree is readable: Windows UIA+MSAA, macOS System Events, Linux
+AT-SPI): `ax_desktop_observe` is the recommended first call: it returns the
+tree when readable and automatically returns a budgeted screenshot with an
+explicit `mode:"screenshot-fallback"` when an app has no usable tree; set
+`include_screenshot:true` for a visual cross-check. The underlying
+`ax_desktop_ax_snapshot` returns the tree as text with live refs, budgeted,
+with an optional `find:"text"` filter. `ax_desktop_ax_click` uses headless
+pattern actions first, then a trusted coordinate fallback;
+`ax_desktop_ax_set` is read-back-verified and `ax_desktop_ax_read` refreshes a
+known ref. On drivers that expose semantic patterns (`ax_desktop_ax_action`),
+idempotent `check`/`uncheck`, `expand`/`collapse`, `focus`, `clear`, `select`,
+and `scroll_to` report their postcondition instead of assuming delivery. Same
+ref discipline as the browser: refs re-resolve live at action time, stale refs
+fail typed. The separate coordinate/screenshot tools remain available for
+direct visual control.
 
 ## The loop the model is guided into
 
@@ -277,6 +312,10 @@ ax_click {e7}      → returns the DIFF (removed/added/changed + text changes)
 ax_type {e9, text} → returns the diff (value="…" appears)
 …                  → screenshots ONLY for visual/canvas checks (budget-capped)
 ```
+
+For native desktop apps, start with `ax_desktop_observe`: the same call chooses
+the accessibility-tree path for ordinary controls and the screenshot path for
+custom-rendered or inaccessible surfaces.
 
 Cross-origin iframes appear in the snapshot as `--- frame f1 (url) ---`
 sections with `f1:eN` refs — same loop, same diffs, frame-stable refs.

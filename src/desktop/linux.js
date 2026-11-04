@@ -5,7 +5,7 @@
  * a JXA/CoreGraphics one; both shell out to the OS's scriptable surface.
  * Linux has no guaranteed scripting surface (xdotool/wmctrl are extra apt
  * packages), so this driver speaks X11 directly through src/desktop/x11.js
- * — same contract as the Windows driver (coordinate+vision mode):
+ * — same contract as the Windows driver (input/capture fallback mode):
  *
  *   - input: XTEST FakeInput (trusted, server-synthesized events — the X
  *     equivalent of SendInput), strictly ordered like the Windows driver
@@ -14,15 +14,16 @@
  *   - window list/activate: EWMH properties on the root window
  *     (_NET_CLIENT_LIST / _NET_WM_NAME / _NET_WM_PID / _NET_ACTIVE_WINDOW)
  *
- * No OS accessibility tree on X11 v1 (AT-SPI is a bus protocol out of scope
- * here) — the ax_* browser tools remain the structure-first surface, and
- * this driver is the fallback for native apps, exactly like Windows today.
+ * The native structure layer is AT-SPI over the session D-Bus (implemented by
+ * src/desktop/atspi.js); X11 remains the screenshot/input fallback for apps
+ * that expose no readable tree, exactly like the Windows and macOS drivers.
  */
 import { AxError, Codes } from "../core/errors.js";
 import { KEYS, parseCombo } from "../core/actuate.js";
 import { DEFAULT_BUDGET_BYTES } from "../core/screenshot.js";
 import { X11Client, FakeEventType } from "./x11.js";
 import { encodeJPEG } from "./jpeg.js";
+import { axBudget, axRenderTree } from "./axrefs.js";
 import { spawn } from "node:child_process";
 
 /** Shared KEYS-table names → X keysyms (Latin-1 + the standard ranges). */
@@ -629,11 +630,15 @@ export class LinuxDriver {
   }
 
   async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10 } = {}) {
+    maxNodes = axBudget(maxNodes, 250);
+    maxDepth = axBudget(maxDepth, 10, { min: 0, max: 50 });
     const atspi = await this.ensureAtspi();
     const appRef = await this.resolveAtspiApp({ pid, name, front });
     const appName = await atspi.name(appRef);
     const nodes = [];
     let truncated = false;
+    let hitMaxDepth = false;
+    let walkFailures = 0;
     let frontier = [{ ref: appRef, depth: 0, refPath: "ax0" }];
     const TEXT_ROLES = new Set(["text", "entry", "text box", "spin button", "paragraph", "document text", "terminal"]);
     while (frontier.length) {
@@ -651,7 +656,14 @@ export class LinuxDriver {
       }));
       for (const info of infos) {
         if (nodes.length >= maxNodes) { truncated = true; break; }
-        const row = { ref: info.refPath, role: info.role || "unknown", name: info.nameText || "" };
+        const rowIndex = nodes.length;
+        const row = {
+          ref: info.refPath,
+          p: info.parentIndex ?? -1,
+          role: info.role || "unknown",
+          name: info.nameText || "",
+          title: info.nameText || "",
+        };
         const has = (i) => info.ifaces.some((f) => String(f).endsWith(i));
         // Bounds and text/value fetches are best-effort and only when the
         // interface exists — keeps the walk's round trips bounded.
@@ -659,7 +671,10 @@ export class LinuxDriver {
           try {
             const b = await atspi.bounds(info.ref);
             // GNOME reports INT32_MIN sentinels for unplaced actors — drop.
-            if (b.w > 0 && b.h > 0 && b.x > -1e9 && b.y > -1e9) row.bounds = b;
+            if (b.w > 0 && b.h > 0 && b.x > -1e9 && b.y > -1e9) {
+              row.bounds = b;
+              Object.assign(row, b);
+            }
           } catch {}
         }
         if (has("Text") && TEXT_ROLES.has((info.role || "").toLowerCase())) {
@@ -671,20 +686,40 @@ export class LinuxDriver {
         if (has("Value")) {
           try { row.value = await atspi.value(info.ref); } catch {}
         }
+        if (row.value == null && row.text) row.value = row.text;
+        row.act = has("Action") || has("EditableText") || has("Value");
         nodes.push(row);
-        if (info.depth < maxDepth) {
-          try {
-            const kids = await atspi.children(info.ref);
-            frontier.push(...kids.map((k, i) => ({ ref: k, depth: info.depth + 1, refPath: `${info.refPath}.${i}` })));
-          } catch {}
+        if (info.depth >= maxDepth) {
+          hitMaxDepth = true;
+          truncated = true;
+          continue;
+        }
+        try {
+          const kids = await atspi.children(info.ref);
+          frontier.push(...kids.map((k, i) => ({
+            ref: k,
+            depth: info.depth + 1,
+            refPath: `${info.refPath}.${i}`,
+            parentIndex: rowIndex,
+          })));
+        } catch {
+          // A transport/provider fault is not an empty child list. Preserve
+          // the useful prefix, but make the observation explicitly partial.
+          walkFailures++;
         }
       }
     }
+    const { text, byRef } = axRenderTree(nodes);
     return {
       app: appName,
       nodes,
       truncated,
       node_count: nodes.length,
+      hit_max_depth: hitMaxDepth,
+      walk_failures: walkFailures,
+      complete: !truncated && walkFailures === 0,
+      text,
+      refs: byRef.size,
       note: "AT-SPI snapshot (Linux structure-first): refs are child-index paths from the app root and re-resolve live at action time.",
     };
   }
@@ -782,6 +817,79 @@ export class LinuxDriver {
     }
     const readBack = has("Text") ? await atspi.text(node, 0, -1).catch(() => null) : null;
     return { value_set: String(value), via: "atspi-editabletext", ...(readBack !== null ? { read_back_matches: readBack === String(value) } : {}) };
+  }
+
+  /** Native AT-SPI semantic actions. State-changing operations are
+   * idempotent when a desired state is supplied and verify the state again
+   * after DoAction; this is the same safety contract as the Windows UIA path.
+   */
+  async axAction({ ref, action, pid, name, front } = {}) {
+    const allowed = new Set(["focus", "clear", "toggle", "check", "uncheck", "select", "expand", "collapse", "scroll_to"]);
+    if (!allowed.has(action)) {
+      throw new AxError(Codes.COMMAND_REJECTED, `ax_action: unsupported action ${JSON.stringify(action)}`, { retry: "never" });
+    }
+    const atspi = await this.ensureAtspi();
+    const appRef = await this.resolveAtspiApp({ pid, name, front });
+    const node = await this.resolveAtspiRef(ref, appRef);
+    const ifaces = await atspi.interfaces(node).catch(() => []);
+    const has = (i) => ifaces.some((f) => String(f).endsWith(i));
+    const fail = (message, retry = "never") => { throw new AxError(Codes.COMMAND_REJECTED, message, { retry }); };
+
+    if (action === "focus") {
+      if (!has("Component")) fail(`Element ${ref} has no AT-SPI Component interface for focus.`);
+      const ok = await atspi.grabFocus(node).catch(() => false);
+      if (!ok) throw new AxError(Codes.DESKTOP_OP_FAILED, `AT-SPI GrabFocus did not report success for ${ref}.`, { retry: "retry" });
+      return { action_sent: "sent", disposition: "delivered_verified", ref, action, verified: true, via: "atspi-grab-focus" };
+    }
+    if (action === "clear") {
+      if (!has("EditableText")) fail(`Element ${ref} does not expose AT-SPI EditableText.`);
+      const ok = await atspi.setTextContents(node, "");
+      if (!ok) throw new AxError(Codes.DESKTOP_OP_FAILED, `EditableText.SetTextContents returned false for ${ref}.`, { retry: "retry" });
+      const readBack = has("Text") ? await atspi.text(node, 0, -1).catch(() => null) : null;
+      if (readBack !== null && readBack !== "") throw new AxError(Codes.DESKTOP_OP_FAILED, `Clear read-back for ${ref} was not empty.`, { retry: "retry" });
+      return { action_sent: "sent", disposition: readBack === null ? "delivered_unverified" : "delivered_verified", ref, action, verified: readBack === null ? false : true, via: "atspi-editabletext" };
+    }
+    if (action === "scroll_to") {
+      fail(`AT-SPI scroll_to is not exposed by this zero-dependency driver yet; use ax_desktop_scroll with a fresh screenshot.`, "never");
+    }
+
+    const count = await atspi.actionCount(node).catch(() => 0);
+    const names = [];
+    for (let i = 0; i < Math.min(count, 16); i++) names.push((await atspi.actionName(node, i).catch(() => "")).toLowerCase());
+    const choose = (wanted) => {
+      for (const name of wanted) {
+        const i = names.findIndex((candidate) => candidate === name || candidate.includes(name));
+        if (i >= 0) return i;
+      }
+      return -1;
+    };
+    const states = async () => new Set(await atspi.states(node).catch(() => []));
+    const before = await states();
+    if (action === "check" || action === "uncheck") {
+      const checked = before.has("checked");
+      const desired = action === "check";
+      if (checked === desired) return { action_sent: "not_needed", disposition: "satisfied_without_delivery", satisfied: true, verified: true, ref, action, state: [...before] };
+    }
+    const wanted = action === "expand" || action === "collapse"
+      ? [action]
+      : action === "select" ? ["select", "activate", "click", "press"]
+        : ["toggle", "check", "uncheck", "activate", "click", "press"];
+    const index = choose(wanted);
+    if (index < 0) fail(`Element ${ref} has no AT-SPI action for ${action} (reported: ${names.join(", ") || "none"}).`);
+    const done = await atspi.doAction(node, index);
+    if (!done) throw new AxError(Codes.DESKTOP_OP_FAILED, `AT-SPI action ${names[index]} returned false for ${ref}.`, { retry: "retry" });
+    const after = await states();
+    let verified = false;
+    if (action === "toggle") verified = after.has("checked") !== before.has("checked");
+    else if (action === "check") verified = after.has("checked");
+    else if (action === "uncheck") verified = !after.has("checked");
+    else if (action === "expand") verified = after.has("expanded");
+    else if (action === "collapse") verified = after.has("collapsed");
+    else if (action === "select") verified = after.has("selected") || after.has("focused");
+    if (!verified && action !== "select") {
+      throw new AxError(Codes.DESKTOP_OP_FAILED, `AT-SPI action ${action} was sent but its state postcondition was not observed.`, { retry: "retry", sideEffect: "uncertain" });
+    }
+    return { action_sent: "sent", disposition: verified ? "delivered_verified" : "delivered_unverified", ref, action, verified, via: `atspi-action:${names[index] || index}`, state_before: [...before], state_after: [...after] };
   }
 
   dispose() {
