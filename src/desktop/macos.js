@@ -26,6 +26,8 @@ import { axBudget, axPathToRef, axRefToPath, axRenderTree } from "./axrefs.js";
 export { axRenderTree };
 
 const COMMAND_TIMEOUT_MS = 15_000;
+const WINDOWS_WALK_MAX_ATTEMPTS = 2;
+const WINDOWS_WALK_RETRY_DELAY_MS = 100;
 /** Probe results are cached briefly: a screenshot used to cost four process
  *  spawns (screen_info + permissions + screencapture + sips); caching the two
  *  JXA probes halves it. Every DESKTOP_PERMISSION_REQUIRED failure
@@ -47,13 +49,18 @@ function run(file, args, { timeout = COMMAND_TIMEOUT_MS, hint = PERMISSION_HINT 
     execFile(file, args, { timeout, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || err.message || `${file} failed`).trim().slice(0, 600);
+        const timedOut = err.killed === true || err.code === "ETIMEDOUT";
         const permission = /not allowed assistive access|not allowed to send|not authorized|could not create image from (rect|display)|screen recording|accessibility|kCGErrorFailure|operation not permitted/i.test(detail);
         // A capture that fails after a *passing* preflight is the classic
         // stale-grant signature (TCC still trusts an old binary path).
         const stale = permission && /could not create image from (rect|display)|operation not permitted/i.test(detail);
         reject(new AxError(permission ? Codes.DESKTOP_PERMISSION_REQUIRED : Codes.DESKTOP_OP_FAILED,
-          `${file} failed: ${detail}`,
-          { hint: stale ? STALE_PERMISSION_HINT : hint, retry: "retry" }));
+          timedOut ? `${file} timed out after ${timeout}ms: ${detail}` : `${file} failed: ${detail}`,
+          {
+            hint: stale ? STALE_PERMISSION_HINT : hint,
+            retry: "retry",
+            ...(timedOut ? { facts: { native_timeout: true, timeout_ms: timeout } } : {}),
+          }));
       } else {
         resolve(String(stdout));
       }
@@ -634,12 +641,12 @@ export class MacDriver {
     return this.runFn(file, args, options);
   }
 
-  jxa(code) {
-    return this.command("osascript", ["-l", "JavaScript", "-e", code]);
+  jxa(code, options) {
+    return this.command("osascript", ["-l", "JavaScript", "-e", code], options);
   }
 
-  applescript(code) {
-    return this.command("osascript", ["-e", code]);
+  applescript(code, options) {
+    return this.command("osascript", ["-e", code], options);
   }
 
   async screenInfo({ refresh = false } = {}) {
@@ -875,10 +882,11 @@ export class MacDriver {
     if (dx !== 0 || dy !== 0) {
       // Contract (matches ax_scroll in the browser): dy>0 scrolls content
       // DOWN, dy<0 UP; dx>0 LEFT-to-right. CG deltas encode the wheel, not
-      // the content: under Natural Scrolling a negative delta moves content
-      // down; under traditional scrolling a positive one does.
+      // the content. The native event builder negates these payload values;
+      // Natural Scrolling therefore keeps the browser-facing sign here,
+      // while traditional scrolling flips it.
       const natural = await this._naturalScrolling();
-      const map = (v) => (natural ? -v : v);
+      const map = (v) => (natural ? v : -v);
       const events = dy !== 0 || dx !== 0 ? [{
         kind: "scroll",
         dx: dx !== 0 ? map(dx) : 0,
@@ -922,7 +930,17 @@ export class MacDriver {
     // — ~1 s with many processes — so agents should treat this as an anchor
     // call, not a poll. Row bounds (global display points) let an agent
     // target a window's content directly.
-    const payload = parseJson(await this.jxa(WINDOWS_SCRIPT), "windows_ax");
+    let payload;
+    for (let attempt = 0; attempt < WINDOWS_WALK_MAX_ATTEMPTS; attempt++) {
+      try {
+        payload = parseJson(await this.jxa(WINDOWS_SCRIPT), "windows_ax");
+        break;
+      } catch (e) {
+        const retryableTimeout = e?.facts?.native_timeout === true;
+        if (!retryableTimeout || attempt + 1 >= WINDOWS_WALK_MAX_ATTEMPTS) throw e;
+        await new Promise((resolve) => setTimeout(resolve, WINDOWS_WALK_RETRY_DELAY_MS));
+      }
+    }
     const axRows = Array.isArray(payload?.processes) ? payload.processes : [];
     const axAccessFull = payload?.window_access === true;
     const axAccess = Array.isArray(payload) ? "unknown" : axAccessFull ? "full" : "process-fallback";
@@ -972,9 +990,26 @@ export class MacDriver {
     const wantWindowId = Number(windowId) || 0;
     const out = parseJson(await this.jxa(`
       ObjC.import('ApplicationServices');
+      ObjC.import('AppKit');
       if (!$.AXIsProcessTrusted()) throw new Error('Accessibility permission required');
       (function () {
-        var se = Application("System Events"), want = ${want}, wantPid = ${wantPid ?? 0}, wantWindowId = ${wantWindowId};
+        var want = ${want}, wantPid = ${wantPid ?? 0}, wantWindowId = ${wantWindowId};
+        // Chromium launched with its own profile can be a valid
+        // NSRunningApplication while System Events omits it from the
+        // non-background process list. Use the native PID path first so
+        // launched headed browsers can be activated; retain System Events
+        // for title/window matching and older applications.
+        if (wantPid) {
+          try {
+            var running = $.NSRunningApplication.runningApplicationWithProcessIdentifier(wantPid);
+            if (running && Boolean(running.activateWithOptions(1))) {
+              var appName = '';
+              try { appName = String(ObjC.unwrap(running.localizedName)); } catch (_) {}
+              return JSON.stringify({ ok: true, application: appName || ('pid ' + wantPid), pid: wantPid, via: 'NSRunningApplication' });
+            }
+          } catch (_) {}
+        }
+        var se = Application("System Events");
         var lower = want.toLowerCase();
         var processes = se.processes.whose({ backgroundOnly: false })();
         for (var i = 0; i < processes.length; i++) {

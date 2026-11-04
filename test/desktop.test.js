@@ -61,7 +61,7 @@ test("macOS permission probe is non-interactive and typed", { skip: !macEnabled 
 
 test("macOS screenshot reports the typed TCC error when preflight denies access", { skip: !macEnabled }, async (t) => {
   const permissions = await driver.permissions();
-  if (permissions.screen_recording !== false) t.skip("Screen Recording is already granted or unavailable to preflight");
+  if (permissions.screen_recording !== false) return t.skip("Screen Recording is already granted or unavailable to preflight");
   await assert.rejects(
     () => driver.screenshot({ x: 0, y: 0, w: 1, h: 1, budgetBytes: 20_000 }),
     (e) => e.code === "DESKTOP_PERMISSION_REQUIRED" && /Screen Recording|Grant the host|screencapture/i.test(`${e.message} ${e.hint ?? ""}`),
@@ -70,7 +70,7 @@ test("macOS screenshot reports the typed TCC error when preflight denies access"
 
 test("macOS posted input fails typed when Accessibility preflight denies access", { skip: !macEnabled }, async (t) => {
   const permissions = await driver.permissions();
-  if (permissions.accessibility !== false) t.skip("Accessibility is already granted");
+  if (permissions.accessibility !== false) return t.skip("Accessibility is already granted");
   await assert.rejects(
     () => driver.move(0, 0),
     (e) => e.code === "DESKTOP_PERMISSION_REQUIRED" && /Accessibility|assistive/i.test(`${e.message} ${e.hint ?? ""}`),
@@ -136,7 +136,7 @@ test("macOS input adapter emits correct button, scroll, and modifier events", as
   assert.match(scripts, /kCGEventRightMouseDown/);
   assert.match(scripts, /kCGMouseButtonRight/);
   assert.match(scripts, /var e0 = \$\.CGEventCreateMouseEvent[^]*var e1 = \$\.CGEventCreateMouseEvent[^]*var e2 = \$\.CGEventCreateMouseEvent/);
-  assert.match(scripts, /CGEventCreateScrollWheelEvent[^]*, 2, -9, -7/);
+  assert.match(scripts, /CGEventCreateScrollWheelEvent[^]*, 2, 9, 7/);
   assert.match(scripts, /key code 120 using \{command down\}/);
 });
 
@@ -319,18 +319,18 @@ test("macOS wheel follows the Natural Scrolling preference (content-direction co
   const natural = driverWithPref("1\n");
   await natural.d.wheel(0, 9);
   let m = posted(natural.calls);
-  assert.equal(m[2], "9", "natural ON → positive CG delta moves content down (builder pre-negates)");
+  assert.equal(m[2], "-9", "natural ON → negative CG delta moves content down (builder pre-negates)");
   const traditional = driverWithPref("0\n");
   await traditional.d.wheel(0, 9);
   m = posted(traditional.calls);
-  assert.equal(m[2], "-9", "natural OFF → negative CG delta moves content down");
+  assert.equal(m[2], "9", "natural OFF → positive CG delta moves content down");
   // Two-axis case keeps dx in wheel1 with the same mapping.
   const nat2 = driverWithPref("1\n");
   await nat2.d.wheel(7, 9);
   m = posted(nat2.calls);
   assert.equal(m[1], "2");
-  assert.equal(m[2], "9");
-  assert.equal(m[3], "7");
+  assert.equal(m[2], "-9");
+  assert.equal(m[3], "-7");
 });
 
 test("macOS windows(): full-AX rows carry titles and global-point bounds", async () => {
@@ -365,6 +365,23 @@ test("macOS windows(): without Accessibility, process-level rows + honest hint",
   assert.match(out.note, /grant Accessibility/);
 });
 
+test("macOS windows(): retries a transient System Events timeout", async () => {
+  let attempts = 0;
+  const payload = { window_access: false, processes: [{ name: "Terminal", pid: 646, windows: [] }] };
+  const d = new MacDriver({ runFn: async () => {
+    attempts++;
+    if (attempts === 1) {
+      const error = new Error("osascript timed out");
+      error.facts = { native_timeout: true };
+      throw error;
+    }
+    return JSON.stringify(payload);
+  } });
+  const out = await d.windows();
+  assert.equal(attempts, 2);
+  assert.equal(out.windows[0].application, "Terminal");
+});
+
 test("macOS activate accepts a pid (robust when titles are TCC-gated)", async () => {
   const calls = [];
   const d = new MacDriver({ runFn: async (file, args) => {
@@ -375,6 +392,8 @@ test("macOS activate accepts a pid (robust when titles are TCC-gated)", async ()
   assert.equal(r.activated, true);
   assert.equal(r.application, "Google Chrome");
   assert.match(calls[0], /wantPid = 101/);
+  assert.match(calls[0], /NSRunningApplication\.runningApplicationWithProcessIdentifier/);
+  assert.match(calls[0], /activateWithOptions/);
   await assert.rejects(() => d.activate({}), (e) => e.code === "COMMAND_REJECTED" && /title, pid, or window_id/.test(e.message) === true);
 });
 
@@ -530,7 +549,7 @@ test("macOS ax_snapshot: no matching app is typed REF_NOT_FOUND; AX-missing is t
 test("macOS ax ops fail typed without Accessibility (live, denial path)", { skip: !macEnabled }, async (t) => {
   const d = new MacDriver();
   const p = await d.permissions();
-  if (p.accessibility === true) t.skip("Accessibility is granted here — granted paths run in the manual lane");
+  if (p.accessibility === true) return t.skip("Accessibility is granted here — granted paths run in the manual lane");
   await assert.rejects(
     () => d.axSnapshot({ front: true }),
     (e) => e.code === "DESKTOP_PERMISSION_REQUIRED" && /Accessibility/.test(e.message) === true,

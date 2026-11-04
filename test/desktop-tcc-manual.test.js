@@ -23,7 +23,7 @@ import { getDesktopDriver } from "../src/desktop/index.js";
 const manual = process.env.AXUSE_TEST_MACOS_TCC_MANUAL === "1";
 const isMac = process.platform === "darwin";
 
-test("tcc lane: granted Screen Recording + Accessibility is verified BEFORE anything runs", { skip: !manual || !isMac }, async () => {
+test("tcc lane: granted Screen Recording + Accessibility is verified BEFORE anything runs", { skip: !manual || !isMac, concurrency: false }, async () => {
   const d = await getDesktopDriver();
   const p = await d.permissions({ refresh: true });
   const problems = [];
@@ -36,7 +36,7 @@ test("tcc lane: granted Screen Recording + Accessibility is verified BEFORE anyt
   }
 });
 
-test("tcc lane: real screenshot succeeds and stays budgeted (granted path)", { skip: !manual || !isMac }, async () => {
+test("tcc lane: real screenshot succeeds and stays budgeted (granted path)", { skip: !manual || !isMac, concurrency: false }, async () => {
   const d = await getDesktopDriver();
   const info = await d.screenInfo({ refresh: true });
   // A 200x120 slice at the top-left of the primary display: enough to prove
@@ -48,7 +48,7 @@ test("tcc lane: real screenshot succeeds and stays budgeted (granted path)", { s
   assert.ok(shot.bytes <= 120_000);
 });
 
-test("tcc lane: inert input event round-trips through the CGEvent tap (granted path)", { skip: !manual || !isMac }, async () => {
+test("tcc lane: inert input event round-trips through the CGEvent tap (granted path)", { skip: !manual || !isMac, concurrency: false }, async () => {
   const d = await getDesktopDriver();
   // A zero-delta scroll event: a REAL posted event through the HID tap that
   // moves nothing and types nothing — end-to-end proof of the trusted-input
@@ -57,7 +57,7 @@ test("tcc lane: inert input event round-trips through the CGEvent tap (granted p
   assert.equal(res.action_sent, "sent");
 });
 
-test("tcc lane: wheel direction matches the browser contract under this host's scroll preference", { skip: !manual || !isMac }, async () => {
+test("tcc lane: wheel direction matches the browser contract under this host's scroll preference", { skip: !manual || !isMac, concurrency: false }, async () => {
   // Live pin for the natural-scrolling sign mapping (unit-tested; this
   // records the on-host truth for the evidence file). A zero-delta event
   // again: it proves the preference read + event construction, while the
@@ -72,7 +72,7 @@ test("tcc lane: wheel direction matches the browser contract under this host's s
   assert.equal(typeof natural, "boolean");
 });
 
-test("tcc lane: recovery — a denied-then-granted transition is seen without host restart", { skip: !manual || !isMac }, async () => {
+test("tcc lane: recovery — a denied-then-granted transition is seen without host restart", { skip: !manual || !isMac, concurrency: false }, async () => {
   // Cache invalidation contract: after invalidateCaches(), the next
   // permissions() must re-probe (recovery visibility). On an already-granted
   // host the values stay true — the assertion is that the re-probe HAPPENED.
@@ -83,7 +83,7 @@ test("tcc lane: recovery — a denied-then-granted transition is seen without ho
   assert.equal(again.accessibility, true, "re-probe after invalidation still sees the grant");
 });
 
-test("tcc lane: AX structure layer — snapshot + read round-trip on a real app", { skip: !manual || !isMac }, async (t) => {
+test("tcc lane: AX structure layer — snapshot + read round-trip on a real app", { skip: !manual || !isMac, concurrency: false }, async (t) => {
   const d = await getDesktopDriver();
   const p = await d.permissions({ refresh: true });
   if (p.accessibility !== true) assert.fail("AX pin needs Accessibility granted (lane misconfiguration)");
@@ -99,7 +99,7 @@ test("tcc lane: AX structure layer — snapshot + read round-trip on a real app"
   console.log(`[tcc-manual] ax pin: ${snap.app} → ${snap.nodes} nodes, ref ${ref} = ${read.role}`);
 });
 
-test("tcc lane: LIVE scroll-direction pin — wheel(0,+N) scrolls OUR page down, world-visible truth", { skip: !manual || !isMac }, async (t) => {
+test("tcc lane: LIVE scroll-direction pin — wheel(0,+N) scrolls OUR page down, world-visible truth", { skip: !manual || !isMac, concurrency: false }, async (t) => {
   // The natural-scrolling sign mapping is unit-pinned by derivation; this
   // test measures it against reality. It scrolls only axuse's OWN fixture
   // window (launched at a fixed position) and reads window.scrollY back
@@ -110,7 +110,7 @@ test("tcc lane: LIVE scroll-direction pin — wheel(0,+N) scrolls OUR page down,
     assert.fail("scroll pin needs Accessibility granted (this lane is misconfigured otherwise)");
   }
   const { BrowserHandle } = await import("../src/core/cdp.js");
-  const html = "data:text/html,<!doctype html><html><body style='margin:0'><div style='height:4000px;background:linear-gradient(#333,#fff)'><h1 style='position:fixed;top:8px;left:8px' id='s'>0</h1></div><script>window.addEventListener('scroll',()=>document.getElementById('s').textContent=Math.round(scrollY))</script></body></html>";
+  const html = "data:text/html,<!doctype html><html><body style='margin:0'><div style='height:4000px;background:linear-gradient(%23333,%23fff)'><h1 style='position:fixed;top:8px;left:8px' id='s'>0</h1></div><script>window.addEventListener('scroll',()=>document.getElementById('s').textContent=Math.round(scrollY))</script></body></html>";
   const browser = await BrowserHandle.launch({
     headless: false, // real windows receive CGEvent input; headless does not
     extraArgs: ["--window-position=40,60", "--window-size=500,500", "--activate-on-launch"],
@@ -122,10 +122,23 @@ test("tcc lane: LIVE scroll-direction pin — wheel(0,+N) scrolls OUR page down,
   await sleep(800); // let the window settle into place
   // Focus OUR window and park the cursor over its content area.
   await d.activate({ pid: browser.proc.pid });
+  // App activation selects the macOS application; CDP must also select the
+  // freshly-created page target inside that application before native wheel
+  // events can reach the fixture document.
+  await browser.bringToFront(sessionId);
   await sleep(300);
-  const info = await d.screenInfo({ refresh: true });
-  const cx = info.x + 40 + 250, cy = info.y + 60 + 250; // window center per launch args
+  // Use the live CDP window bounds rather than assuming macOS honored the
+  // launch-position flags; the native event must land inside this target's
+  // actual content window.
+  const windowTarget = await browser.conn.send("Browser.getWindowForTarget", { targetId });
+  const windowState = await browser.conn.send("Browser.getWindowBounds", { windowId: windowTarget.windowId });
+  const cx = windowState.bounds.left + windowState.bounds.width / 2;
+  const cy = windowState.bounds.top + windowState.bounds.height / 2;
   await d.move(cx, cy);
+  // Moving does not transfer keyboard/mouse focus on macOS. Click the empty
+  // body of our own fixture so the subsequent native wheel is delivered to
+  // the page, never to an operator window.
+  await d.click({ x: cx, y: cy });
   await sleep(200);
   const before = await browser.conn.send("Runtime.evaluate", { expression: "Math.round(scrollY)", returnByValue: true }, sessionId);
   await d.wheel(0, 120); // contract: content DOWN

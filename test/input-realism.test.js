@@ -135,7 +135,7 @@ test("human fill: ax_fill {human:true} focuses and types humanly into every fiel
       for (const id of ["u", "p"]) {
         const el = document.getElementById(id);
         ["keydown", "input"].forEach((n) => el.addEventListener(n, (e) =>
-          window.__k.push({ id, n, key: e.key, code: e.code || null, ctrl: e.ctrlKey, trusted: e.isTrusted })));
+          window.__k.push({ id, n, key: e.key, code: e.code || null, ctrl: e.ctrlKey, meta: e.metaKey, trusted: e.isTrusted })));
       }
     </script></form>`;
   const opened = await c.execute("open", { url: html, headless: true, settle_ms: 150 });
@@ -150,10 +150,9 @@ test("human fill: ax_fill {human:true} focuses and types humanly into every fiel
   });
   assert.equal(filled.action_sent, "sent");
   const keys = JSON.parse((await c.execute("evaluate", { expression: "window.__k" })).value ?? "[]");
-  // per-char pairs in EACH field (the select-all Ctrl+A pairs are excluded
-  // by the ctrl flag — they are the command's, not the typing's).
-  const downs = keys.filter((k) => k.n === "keydown" && !k.ctrl && k.key.length === 1);
-  // per-char pairs in EACH field (select-all combos add Ctrl/A pairs, excluded here)
+  // Per-character pairs in each field. The select-all command is Ctrl+A on
+  // Windows/Linux and Command+A on macOS, so exclude either modifier.
+  const downs = keys.filter((k) => k.n === "keydown" && !k.ctrl && !k.meta && k.key.length === 1);
   assert.equal(downs.filter((k) => k.id === "u").length, 3, "3 keydowns in the user field");
   assert.equal(downs.filter((k) => k.id === "p").length, 6, "6 keydowns in the pass field");
   assert.ok(keys.every((k) => k.trusted), "every event trusted");
