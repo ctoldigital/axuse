@@ -99,12 +99,18 @@ Accessibility grant) mirrors the browser discipline:
    when a visual cross-check is useful.
 3. **`ax_desktop_ax_snapshot {pid|name|front}`** → the app's accessibility
    tree with roles, titles, values, bounds, and live refs — the desktop twin
-   of `ax_observe`. Budgeted (truncation is reported as facts).
-4. **Act on refs, not pixels**: `ax_desktop_ax_click {ref}` (trusted AXPress;
-   automatic coordinate fallback when an app refuses), `ax_desktop_ax_set
-   {ref, value}` (writable text fields, read-back verified), and
-   `ax_desktop_ax_read {ref}` for fresh facts. Stale refs fail typed
-   `REF_NOT_FOUND` with a reobserve hint — same vocabulary as the browser.
+   of `ax_observe`. Budgeted (truncation and identity proof are reported as
+   facts); retain the returned `snapshot_id` when a workflow crosses turns.
+4. **Act on refs, not pixels**: `ax_desktop_ax_find {query}` returns compact
+   native matches; `ax_desktop_ax_wait {query}` waits for async windows,
+   menus, and dialogs with a bounded typed timeout. Then use
+   `ax_desktop_ax_click {ref}` (trusted AXPress; automatic coordinate fallback
+   when an app refuses), `ax_desktop_ax_set {ref, value}` (writable text
+   fields, read-back verified), and `ax_desktop_ax_read {ref}` for fresh facts.
+   The MCP layer proves a stable identity in a complete snapshot and fresh
+   tree before dispatch, so stale or ambiguous twin refs fail typed with a
+   reobserve hint — same safety goal as the browser, without silent sibling
+   mis-targeting.
 5. Coordinates + screenshots (`ax_desktop_click`, `ax_desktop_screenshot`)
    remain the fallback for canvas/games — the same "structure before
    pixels" rule as the browser side.
@@ -182,10 +188,10 @@ Desktop is structure-first like the browser tools: read the app's OS
 accessibility tree with `ax_desktop_observe` / `ax_desktop_ax_snapshot` (UIA +
 MSAA on Windows, System Events on macOS, AT-SPI on Linux), act on refs with
 `ax_desktop_ax_click` / `ax_set` / `ax_read` — headless pattern-based
-actions where possible, one trusted coordinate click as fallback. The
-Windows UIA/MSAA and Linux AT-SPI drivers also expose
+actions where possible, one trusted coordinate click as fallback. All three
+platform AX drivers expose
 `ax_desktop_ax_action` for idempotent state actions (`check`, `uncheck`,
-`toggle`, `expand`, `collapse`, `focus`, `clear`, `select`); results include
+`toggle`, `expand`, `collapse`, `focus`, `clear`, `select`, `scroll_to`); results include
 postcondition evidence and never claim a state change from dispatch alone. The
 coordinate + screenshot tools (`ax_desktop_click`, `ax_desktop_screenshot`,
 …) remain the fallback for canvas, games and screens with no tree; the

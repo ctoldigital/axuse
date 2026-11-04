@@ -42,7 +42,7 @@ import { join, dirname } from "node:path";
 import { AxError, Codes } from "../core/errors.js";
 import { KEYS, MOD, parseCombo } from "../core/actuate.js";
 import { DEFAULT_BUDGET_BYTES } from "../core/screenshot.js";
-import { axBudget, axRefToPath, axRenderTree } from "./axrefs.js";
+import { axBudget, axPathToRef, axRefToPath, axRenderTree } from "./axrefs.js";
 
 const PS1 = join(dirname(fileURLToPath(import.meta.url)), "windows.ps1");
 const OP_TIMEOUT_MS = 15_000;
@@ -261,23 +261,36 @@ class WindowsDriver {
     return { pid, name, front: front ?? (!pid && !name) };
   }
 
-  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10 } = {}) {
+  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10, maxSiblings = 10000, deadlineMs = 10000 } = {}) {
     if (!Number.isFinite(Number(pid)) && !name && front !== true) {
       throw new AxError(Codes.COMMAND_REJECTED, "ax_snapshot: one of pid, name, or front=true is required", { retry: "never" });
     }
     // Cold start pays Add-Type of the UIA assemblies; big trees pay the walk.
     const nodeBudget = axBudget(maxNodes, 250);
     const depthBudget = axBudget(maxDepth, 10, { min: 0, max: 50 });
-    const res = await this.#axOp("ax_snapshot", { ...this.#axTarget({ pid, name, front }), max_nodes: nodeBudget, max_depth: depthBudget }, 90_000);
+    const siblingBudget = axBudget(maxSiblings, 10000, { min: 1, max: 10000 });
+    const walkDeadline = axBudget(deadlineMs, 10000, { min: 100, max: 60_000 });
+    const res = await this.#axOp("ax_snapshot", { ...this.#axTarget({ pid, name, front }), max_nodes: nodeBudget, max_depth: depthBudget, max_siblings: siblingBudget, deadline_ms: walkDeadline }, 90_000);
     const nodes = Array.isArray(res.nodes) ? res.nodes : [];
     const { text, byRef } = axRenderTree(nodes);
+    const refFacts = nodes.map((node) => ({
+      ...node,
+      ref: node.ref ?? axPathToRef(node.path),
+    }));
     return {
       app: res.app, pid: res.pid, window_count: res.window_count,
       nodes: nodes.length,
       truncated_children: res.truncated_children || 0,
       hit_max_nodes: !!res.hit_max_nodes,
       hit_max_depth: !!res.hit_max_depth,
-      complete: !(res.truncated_children || res.hit_max_nodes || res.hit_max_depth),
+      hit_max_siblings: !!res.hit_max_siblings,
+      hit_deadline: !!res.hit_deadline,
+      walk_failures: Array.isArray(res.walk_failures) ? res.walk_failures : [],
+      complete: !(res.truncated_children || res.hit_max_nodes || res.hit_max_depth || res.hit_max_siblings || res.hit_deadline || res.walk_failures?.length),
+      // Kept for the MCP ref store; the server removes this internal field
+      // from the model-facing payload. Stable identity is intentionally
+      // separate from mutable value/bounds fields.
+      ref_facts: refFacts,
       text,
       refs: byRef.size,
       note: "refs are live-re-resolved at action time; bounds are physical screen pixels; UIA/MSAA structure layer",

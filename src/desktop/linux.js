@@ -629,30 +629,37 @@ export class LinuxDriver {
     return node;
   }
 
-  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10 } = {}) {
+  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10, maxSiblings = 10000, deadlineMs = 10000 } = {}) {
     maxNodes = axBudget(maxNodes, 250);
     maxDepth = axBudget(maxDepth, 10, { min: 0, max: 50 });
+    maxSiblings = axBudget(maxSiblings, 10000, { min: 1, max: 10000 });
+    deadlineMs = axBudget(deadlineMs, 10000, { min: 100, max: 60_000 });
     const atspi = await this.ensureAtspi();
     const appRef = await this.resolveAtspiApp({ pid, name, front });
     const appName = await atspi.name(appRef);
     const nodes = [];
     let truncated = false;
     let hitMaxDepth = false;
+    let hitMaxSiblings = false;
+    let hitDeadline = false;
     let walkFailures = 0;
+    const started = Date.now();
     let frontier = [{ ref: appRef, depth: 0, refPath: "ax0" }];
     const TEXT_ROLES = new Set(["text", "entry", "text box", "spin button", "paragraph", "document text", "terminal"]);
     while (frontier.length) {
+      if (Date.now() - started >= deadlineMs) { hitDeadline = true; break; }
       if (nodes.length >= maxNodes) { truncated = true; break; }
       // Pipelined per level: role+name+interfaces for the whole frontier.
       const level = frontier;
       frontier = [];
       const infos = await Promise.all(level.map(async (item) => {
-        const [role, nameText, ifaces] = await Promise.all([
+        const [role, nameText, description, ifaces] = await Promise.all([
           atspi.role(item.ref).catch(() => ""),
           atspi.name(item.ref).catch(() => ""),
+          atspi.description(item.ref).catch(() => ""),
           atspi.interfaces(item.ref).catch(() => []),
         ]);
-        return { ...item, role, nameText, ifaces };
+        return { ...item, role, nameText, description, ifaces };
       }));
       for (const info of infos) {
         if (nodes.length >= maxNodes) { truncated = true; break; }
@@ -664,6 +671,8 @@ export class LinuxDriver {
           name: info.nameText || "",
           title: info.nameText || "",
         };
+        if (info.description) row.description = info.description;
+        if (Array.isArray(info.ref) && info.ref.length >= 2) row.native_id = `${String(info.ref[0])}:${String(info.ref[1])}`;
         const has = (i) => info.ifaces.some((f) => String(f).endsWith(i));
         // Bounds and text/value fetches are best-effort and only when the
         // interface exists — keeps the walk's round trips bounded.
@@ -696,7 +705,12 @@ export class LinuxDriver {
         }
         try {
           const kids = await atspi.children(info.ref);
-          frontier.push(...kids.map((k, i) => ({
+          if (kids.length > maxSiblings) {
+            hitMaxSiblings = true;
+            truncated = true;
+          }
+          const boundedKids = kids.slice(0, maxSiblings);
+          frontier.push(...boundedKids.map((k, i) => ({
             ref: k,
             depth: info.depth + 1,
             refPath: `${info.refPath}.${i}`,
@@ -713,11 +727,17 @@ export class LinuxDriver {
     return {
       app: appName,
       nodes,
+      // Internal capture facts consumed by the MCP snapshot/ref store. The
+      // public server payload strips this field so large trees are not paid
+      // for twice by the model.
+      ref_facts: nodes,
       truncated,
       node_count: nodes.length,
       hit_max_depth: hitMaxDepth,
       walk_failures: walkFailures,
-      complete: !truncated && walkFailures === 0,
+      hit_max_siblings: hitMaxSiblings,
+      hit_deadline: hitDeadline,
+      complete: !truncated && walkFailures === 0 && !hitMaxSiblings && !hitDeadline,
       text,
       refs: byRef.size,
       note: "AT-SPI snapshot (Linux structure-first): refs are child-index paths from the app root and re-resolve live at action time.",
@@ -850,7 +870,14 @@ export class LinuxDriver {
       return { action_sent: "sent", disposition: readBack === null ? "delivered_unverified" : "delivered_verified", ref, action, verified: readBack === null ? false : true, via: "atspi-editabletext" };
     }
     if (action === "scroll_to") {
-      fail(`AT-SPI scroll_to is not exposed by this zero-dependency driver yet; use ax_desktop_scroll with a fresh screenshot.`, "never");
+      if (!has("Component")) fail(`Element ${ref} has no AT-SPI Component interface for scroll_to.`);
+      let b;
+      try { b = await atspi.bounds(node); } catch (error) {
+        throw new AxError(Codes.DESKTOP_OP_FAILED, `Could not read bounds before AT-SPI scroll_to: ${error.message}`, { retry: "retry" });
+      }
+      const ok = await atspi.scrollToPoint(node, b.x, b.y).catch(() => false);
+      if (!ok) throw new AxError(Codes.DESKTOP_OP_FAILED, `AT-SPI ScrollToPoint did not report success for ${ref}.`, { retry: "retry" });
+      return { action_sent: "sent", disposition: "delivered_unverified", ref, action, verified: false, via: "atspi-scroll-to-point", note: "AT-SPI exposes delivery but no portable post-scroll visibility read-back" };
     }
 
     const count = await atspi.actionCount(node).catch(() => 0);

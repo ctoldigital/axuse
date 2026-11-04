@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AxError, Codes } from "../core/errors.js";
 import { DEFAULT_BUDGET_BYTES } from "../core/screenshot.js";
-import { axBudget, axRefToPath, axRenderTree } from "./axrefs.js";
+import { axBudget, axPathToRef, axRefToPath, axRenderTree } from "./axrefs.js";
 
 export { axRenderTree };
 
@@ -299,7 +299,7 @@ const AX_SNAPSHOT_SCRIPT = `
   (function () {
     var se = Application('System Events');
     var wantPid = __WANT_PID__, wantName = __WANT_NAME__, wantFront = __WANT_FRONT__;
-    var maxNodes = __MAX_NODES__, maxDepth = __MAX_DEPTH__;
+    var maxNodes = __MAX_NODES__, maxDepth = __MAX_DEPTH__, maxSiblings = __MAX_SIBLINGS__, deadlineMs = __DEADLINE_MS__;
     var procs = se.processes.whose({ backgroundOnly: false })();
     var p = null;
     for (var i = 0; i < procs.length; i++) {
@@ -310,14 +310,17 @@ const AX_SNAPSHOT_SCRIPT = `
       if (wantPid ? pid === wantPid : (String(wantName) ? (name === wantName || name.toLowerCase() === String(wantName).toLowerCase()) : front)) { p = q; break; }
     }
     if (!p) return JSON.stringify({ error: 'no_process', want: wantPid || wantName || 'frontmost' });
-    var nodes = [], truncatedChildren = 0, hitDepth = 0;
+    var nodes = [], truncatedChildren = 0, hitDepth = 0, hitMaxSiblings = false, hitDeadline = false, walkFailures = [], started = Date.now();
     function describe(el, path, parent, depth) {
+      if (Date.now() - started >= deadlineMs) { hitDeadline = true; return null; }
       if (nodes.length >= maxNodes || depth > maxDepth) { if (depth > hitDepth) hitDepth = depth; return null; }
       var pr = {};
       try { pr = el.properties(); } catch (e) { return null; }
       var row = { path: path, p: parent, d: depth };
       try { row.role = String(pr.role || el.role() || ''); } catch (_) {}
       try { row.subrole = pr.subrole ? String(pr.subrole) : null; } catch (_) {}
+      try { row.description = pr.description ? String(pr.description).slice(0, 160) : null; } catch (_) {}
+      try { row.native_id = pr.identifier ? String(pr.identifier) : null; } catch (_) {}
       try { row.title = pr.title != null ? String(pr.title).slice(0, 120) : null; } catch (_) {}
       try { if (row.title == null && pr.description != null) row.title = String(pr.description).slice(0, 120); } catch (_) {}
       try { row.value = pr.value != null ? String(pr.value).slice(0, 200) : null; } catch (_) {}
@@ -327,10 +330,11 @@ const AX_SNAPSHOT_SCRIPT = `
       var idx = nodes.length;
       nodes.push(row);
       var kids = [];
-      try { kids = el.uiElements(); } catch (_) {}
-      var shown = 0;
-      for (var k = 0; k < kids.length && nodes.length < maxNodes; k++) {
-        if (shown >= 60) { truncatedChildren += (kids.length - shown); break; }
+      try { kids = el.uiElements(); } catch (e) { if (walkFailures.length < 32) walkFailures.push({ path: path, error: String(e) }); }
+      var shown = 0, childLimit = Math.min(kids.length, maxSiblings);
+      if (kids.length > maxSiblings) { hitMaxSiblings = true; truncatedChildren += (kids.length - maxSiblings); }
+      for (var k = 0; k < childLimit && nodes.length < maxNodes; k++) {
+        if (Date.now() - started >= deadlineMs) { hitDeadline = true; break; }
         var child = describe(kids[k], path + '/' + k, idx, depth + 1);
         shown++;
         if (child === null && depth + 1 > maxDepth) break;
@@ -340,12 +344,14 @@ const AX_SNAPSHOT_SCRIPT = `
     var wins = [];
     try { wins = p.windows(); } catch (e) { return JSON.stringify({ error: 'no_windows_access', app: String(p.name()), hint: 'Accessibility grant missing for window access' }); }
     for (var w = 0; w < wins.length && nodes.length < maxNodes; w++) {
+      if (Date.now() - started >= deadlineMs) { hitDeadline = true; break; }
       describe(wins[w], String(w), null, 0);
     }
     return JSON.stringify({
       app: String(p.name()), pid: Number(p.unixId()), nodes: nodes,
       truncated_children: truncatedChildren, hit_max_nodes: nodes.length >= maxNodes,
-      hit_max_depth: hitDepth > maxDepth, window_count: wins.length,
+      hit_max_depth: hitDepth > maxDepth, hit_max_siblings: hitMaxSiblings,
+      hit_deadline: hitDeadline, walk_failures: walkFailures, window_count: wins.length,
     });
   })()`;
 
@@ -442,10 +448,100 @@ const AX_SET_SCRIPT = `
     return JSON.stringify({ ok: true, set: value, readBack: back, verified: back === value });
   })()`;
 
+/** Execute a semantic AX action and report a native postcondition. System
+ * Events exposes a slightly different property/action vocabulary per app,
+ * so the script deliberately distinguishes an already-satisfied state from
+ * a dispatched-but-unverified action instead of claiming universal support. */
+const AX_ACTION_SCRIPT = `
+  (function () {
+    var se = Application('System Events');
+    var wantPid = __WANT_PID__, wantName = __WANT_NAME__, wantFront = __WANT_FRONT__;
+    var path = String(__PATH__).split('/'), action = String(__ACTION__);
+    var procs = se.processes.whose({ backgroundOnly: false })();
+    var p = null;
+    for (var i = 0; i < procs.length; i++) {
+      var q = procs[i], pid = 0, name = '', front = false;
+      try { pid = Number(q.unixId()); } catch (_) {}
+      try { name = String(q.name()); } catch (_) {}
+      try { front = Boolean(q.frontmost()); } catch (_) {}
+      if (wantPid ? pid === wantPid : (String(wantName) ? (name === wantName || name.toLowerCase() === String(wantName).toLowerCase()) : front)) { p = q; break; }
+    }
+    if (!p) return JSON.stringify({ error: 'no_process' });
+    var el = null;
+    try {
+      el = p.windows()[Number(path[0])];
+      for (var j = 1; j < path.length && el; j++) el = el.uiElements()[Number(path[j])];
+    } catch (e) { el = null; }
+    if (!el) return JSON.stringify({ error: 'stale_path', path: path.join('/') });
+
+    function props() { try { return el.properties(); } catch (_) { return {}; } }
+    function state() {
+      var pr = props(), value = pr.value, selected = pr.selected, expanded = pr.expanded, focused = pr.focused;
+      var checked = value === true || String(value) === '1' || String(value).toLowerCase() === 'on';
+      var collapsed = expanded === false;
+      return { value: value == null ? null : String(value), checked: checked, selected: selected === true, expanded: expanded === true, collapsed: collapsed, focused: focused === true };
+    }
+    function actionNames() {
+      var out = [];
+      try { var as = el.actions(); for (var k = 0; k < as.length; k++) { try { out.push(String(as[k].name())); } catch (_) {} } } catch (_) {}
+      return out;
+    }
+    function performNamed(names) {
+      try {
+        var as = el.actions();
+        for (var k = 0; k < as.length; k++) {
+          var n = ''; try { n = String(as[k].name()).toLowerCase(); } catch (_) {}
+          for (var z = 0; z < names.length; z++) if (n === names[z].toLowerCase() || n.indexOf(names[z].toLowerCase()) >= 0) {
+            try { as[k].perform(); return true; } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      return false;
+    }
+    var before = state(), names = actionNames(), via = 'System Events';
+    if ((action === 'check' && before.checked) || (action === 'uncheck' && !before.checked) ||
+        (action === 'expand' && before.expanded) || (action === 'collapse' && before.collapsed) ||
+        (action === 'select' && before.selected) || (action === 'focus' && before.focused)) {
+      return JSON.stringify({ ok: true, satisfied: true, verified: true, state_before: before, state_after: before, via: via, actions: names });
+    }
+    try {
+      if (action === 'focus') {
+        el.focused = true;
+        via = 'AXFocused';
+      } else if (action === 'clear') {
+        el.value = '';
+        via = 'AXValue';
+      } else if (action === 'check' || action === 'uncheck' || action === 'toggle') {
+        try { el.click(); via = 'AXPress'; } catch (_) { if (!performNamed(['AXPress', 'press', 'click', 'toggle'])) throw 'no toggle action'; }
+      } else if (action === 'select') {
+        try { el.selected = true; via = 'AXSelected'; } catch (_) { if (!performNamed(['AXSelect', 'select', 'AXPress', 'press', 'click'])) throw 'no select action'; }
+      } else if (action === 'expand' || action === 'collapse') {
+        try { el.expanded = action === 'expand'; via = 'AXExpanded'; } catch (_) {
+          if (!performNamed([action, 'AXPress', 'press', 'click'])) throw 'no expand/collapse action';
+        }
+      } else if (action === 'scroll_to') {
+        if (!performNamed(['AXScrollToVisible', 'scroll to visible', 'AXShowMenu'])) throw 'no scroll-to-visible action';
+        via = 'AXScrollToVisible';
+      } else { return JSON.stringify({ ok: false, error: 'action_unavailable', detail: 'unsupported action ' + action, actions: names }); }
+    } catch (e) { return JSON.stringify({ ok: false, error: 'action_unavailable', detail: String(e), actions: names, state_before: before }); }
+    var after = state(), verified = false;
+    if (action === 'focus') verified = after.focused;
+    else if (action === 'clear') verified = after.value === '';
+    else if (action === 'check') verified = after.checked;
+    else if (action === 'uncheck') verified = !after.checked;
+    else if (action === 'toggle') verified = after.checked !== before.checked;
+    else if (action === 'select') verified = after.selected || after.focused;
+    else if (action === 'expand') verified = after.expanded;
+    else if (action === 'collapse') verified = after.collapsed;
+    else if (action === 'scroll_to') verified = false;
+    if (!verified && action !== 'scroll_to') return JSON.stringify({ ok: false, error: 'postcondition_failed', detail: 'state did not satisfy ' + action, state_before: before, state_after: after, via: via, actions: names });
+    return JSON.stringify({ ok: true, verified: verified, state_before: before, state_after: after, via: via, actions: names });
+  })()`;
+
 /** Fill the __X__ placeholders of an AX script template (numeric or JSON).
  *  Split/join fills: `$`-sequences in user strings must never be
  *  interpreted as replacement patterns. */
-function axScript(template, { pid, name, front, path, value, maxNodes, maxDepth }) {
+function axScript(template, { pid, name, front, path, value, action, maxNodes, maxDepth, maxSiblings, deadlineMs }) {
   let out = template;
   const fill = (ph, v) => { out = out.split(ph).join(v); };
   fill("__WANT_PID__", String(Number(pid) || 0));
@@ -453,8 +549,11 @@ function axScript(template, { pid, name, front, path, value, maxNodes, maxDepth 
   fill("__WANT_FRONT__", String(front === true));
   fill("__PATH__", JSON.stringify(String(path ?? "")));
   fill("__VALUE__", JSON.stringify(value === undefined ? "" : String(value)));
-  fill("__MAX_NODES__", String(Number(maxNodes) || 250));
-  fill("__MAX_DEPTH__", String(Number(maxDepth) || 10));
+  fill("__ACTION__", JSON.stringify(String(action ?? "")));
+  fill("__MAX_NODES__", String(Number.isFinite(Number(maxNodes)) ? Number(maxNodes) : 250));
+  fill("__MAX_DEPTH__", String(Number.isFinite(Number(maxDepth)) ? Number(maxDepth) : 10));
+  fill("__MAX_SIBLINGS__", String(Number.isFinite(Number(maxSiblings)) ? Number(maxSiblings) : 10000));
+  fill("__DEADLINE_MS__", String(Number.isFinite(Number(deadlineMs)) ? Number(deadlineMs) : 10000));
   return out;
 }
 
@@ -914,12 +1013,12 @@ export class MacDriver {
   /** Structure-first snapshot of one app's AX tree (browser-observe style).
    *  Refs are path-encoded (ax1.<j>…) and re-resolved LIVE by the act
    *  ops — the same discipline as browser refs. */
-  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10 } = {}) {
+  async axSnapshot({ pid, name, front, maxNodes = 250, maxDepth = 10, maxSiblings = 10000, deadlineMs = 10000 } = {}) {
     if (!Number.isFinite(Number(pid)) && !name && front !== true) {
       throw new AxError(Codes.COMMAND_REJECTED, "ax_snapshot: one of pid, name, or front=true is required", { retry: "never" });
     }
     const useFront = front ?? (!pid && !name);
-    const out = parseJson(await this.jxa(axScript(AX_SNAPSHOT_SCRIPT, { pid, name, front: useFront, maxNodes: axBudget(maxNodes, 250), maxDepth: axBudget(maxDepth, 10, { min: 0, max: 50 }) })), "ax_snapshot");
+    const out = parseJson(await this.jxa(axScript(AX_SNAPSHOT_SCRIPT, { pid, name, front: useFront, maxNodes: axBudget(maxNodes, 250), maxDepth: axBudget(maxDepth, 10, { min: 0, max: 50 }), maxSiblings: axBudget(maxSiblings, 10000, { min: 1, max: 10000 }), deadlineMs: axBudget(deadlineMs, 10000, { min: 100, max: 60_000 }) })), "ax_snapshot");
     if (out.error === "no_process") {
       throw new AxError(Codes.REF_NOT_FOUND, `no running app matches ${out.want}`,
         { hint: "List apps with ax_desktop_windows, or use front:true for the active app.", retry: "reobserve" });
@@ -930,13 +1029,21 @@ export class MacDriver {
     }
     const nodes = Array.isArray(out.nodes) ? out.nodes : [];
     const { text, byRef } = renderAxTree(nodes);
+    const refFacts = nodes.map((node) => ({
+      ...node,
+      ref: node.ref ?? axPathToRef(node.path),
+    }));
     return {
       app: out.app, pid: out.pid, window_count: out.window_count,
       nodes: nodes.length,
       truncated_children: out.truncated_children || 0,
       hit_max_nodes: !!out.hit_max_nodes,
       hit_max_depth: !!out.hit_max_depth,
-      complete: !(out.truncated_children || out.hit_max_nodes || out.hit_max_depth),
+      hit_max_siblings: !!out.hit_max_siblings,
+      hit_deadline: !!out.hit_deadline,
+      walk_failures: Array.isArray(out.walk_failures) ? out.walk_failures : [],
+      complete: !(out.truncated_children || out.hit_max_nodes || out.hit_max_depth || out.hit_max_siblings || out.hit_deadline || out.walk_failures?.length),
+      ref_facts: refFacts,
       text,
       refs: [...byRef.keys()].length,
       note: "refs are live-re-resolved at action time; bounds are in macOS global display points",
@@ -1005,6 +1112,35 @@ export class MacDriver {
     }
     return { action_sent: "sent", ref, set: out.set, readBack: out.readBack, verified: !!out.verified,
       ...(out.verified ? {} : { note: "read-back mismatch reported, never assumed" }) };
+  }
+
+  async axAction({ ref, action, pid, name, front } = {}) {
+    const allowed = new Set(["focus", "clear", "toggle", "check", "uncheck", "select", "expand", "collapse", "scroll_to"]);
+    if (!allowed.has(action)) {
+      throw new AxError(Codes.COMMAND_REJECTED, `ax_action: unsupported action ${JSON.stringify(action)}`, { retry: "never" });
+    }
+    const path = MacDriver.axRefToPath(ref);
+    if (!path) throw new AxError(Codes.COMMAND_REJECTED, `ax_action: malformed ref "${ref}"`, { retry: "never" });
+    const useFront = front ?? (!pid && !name);
+    const out = parseJson(await this.jxa(axScript(AX_ACTION_SCRIPT, { pid, name, front: useFront, path, action })), "ax_action");
+    if (out.error === "stale_path" || out.error === "no_process") {
+      throw new AxError(Codes.REF_NOT_FOUND, `ref "${ref}" no longer resolves (${out.error})`,
+        { hint: "The UI changed under you — take a fresh ax_snapshot.", retry: "reobserve" });
+    }
+    if (out.error === "action_unavailable") {
+      throw new AxError(Codes.COMMAND_REJECTED, `element does not expose the requested semantic action (${out.detail ?? "no action"})`,
+        { hint: `Available AX actions: ${(out.actions ?? []).join(", ") || "none reported"}.`, retry: "never" });
+    }
+    if (out.error === "postcondition_failed") {
+      throw new AxError(Codes.DESKTOP_OP_FAILED, `semantic action was sent but its postcondition was not observed (${out.detail ?? action})`,
+        { hint: "Re-read the element and retry only after confirming its current state.", retry: "retry", sideEffect: "uncertain" });
+    }
+    if (!out.ok) throw new AxError(Codes.DESKTOP_OP_FAILED, `macOS semantic action failed (${out.detail ?? "unknown error"})`, { retry: "retry" });
+    return {
+      action_sent: out.satisfied ? "not_needed" : "sent",
+      disposition: out.satisfied ? "satisfied_without_delivery" : (out.verified === false ? "delivered_unverified" : "delivered_verified"),
+      ref, action, ...out,
+    };
   }
 
   dispose() {}

@@ -42,6 +42,7 @@ import { browserTools, desktopTools, solverTools, pluginTools } from "./manifest
 import { resolveDesktopDriver, desktopUnavailable } from "../desktop/index.js";
 import { loadSolvers, buildSolveContext, solveWith, pluginDirs } from "../plugins/index.js";
 import { displayUsable, ensureVirtualDisplay, serverModeEnabled } from "../core/vdisplay.js";
+import { axBudget } from "../desktop/axrefs.js";
 
 const VERSION = "0.1.0";
 const SUPPORTED_PROTOCOL = "2025-03-26";
@@ -74,6 +75,140 @@ function filterDesktopSnapshot(snapshot, find) {
   const needle = String(find).toLowerCase();
   const lines = snapshot.text.split("\n").filter((line) => line.toLowerCase().includes(needle));
   return { ...snapshot, text: lines.join("\n"), matches: lines.length, filtered: `find:${find}` };
+}
+
+function desktopTargetArgs(args = {}) {
+  const pid = Number.isFinite(Number(args.pid)) ? Number(args.pid) : undefined;
+  const name = typeof args.name === "string" && args.name ? args.name : undefined;
+  const front = args.front === true || (!pid && !name);
+  return { ...(pid !== undefined ? { pid } : {}), ...(name ? { name } : {}), front };
+}
+
+function desktopPathToRef(path) {
+  const parts = String(path ?? "").split("/");
+  return parts.length && parts.every((part) => /^\d+$/.test(part))
+    ? `ax${parts.map((part) => String(Number(part) + 1)).join(".")}`
+    : null;
+}
+
+function desktopFactRef(fact) {
+  return fact?.ref ?? desktopPathToRef(fact?.path);
+}
+
+/** Identity intentionally excludes mutable value/bounds fields. If an app
+ * exposes only a role, repeated controls are therefore ambiguous by design;
+ * the safe result is a re-observe, never a lookalike click. */
+function desktopIdentity(fact) {
+  const text = (value) => value == null ? null : String(value);
+  return {
+    role: text(fact?.role)?.toLowerCase() ?? null,
+    title: text(fact?.title ?? fact?.name),
+    subrole: text(fact?.subrole),
+    description: text(fact?.description),
+    class_name: text(fact?.class_name ?? fact?.className ?? fact?.class),
+    automation_id: text(fact?.automation_id ?? fact?.automationId),
+    native_id: text(fact?.native_id ?? fact?.native_window_handle ?? fact?.hwnd),
+  };
+}
+
+function sameDesktopIdentity(a, b) {
+  return JSON.stringify(desktopIdentity(a)) === JSON.stringify(desktopIdentity(b));
+}
+
+function desktopMatchText(fact) {
+  return [fact?.role, fact?.title, fact?.name, fact?.description, fact?.value, fact?.text]
+    .filter((value) => value != null).join(" ").toLowerCase();
+}
+
+function desktopMatchRows(snapshot, query, role) {
+  const needle = String(query ?? "").trim().toLowerCase();
+  const wantRole = role ? String(role).trim().toLowerCase() : null;
+  const facts = Array.isArray(snapshot?.ref_facts) ? snapshot.ref_facts : [];
+  return facts.filter((fact) => {
+    const roleText = String(fact?.role ?? "").toLowerCase();
+    return (!needle || desktopMatchText(fact).includes(needle)) && (!wantRole || roleText === wantRole || roleText.endsWith(wantRole));
+  }).map((fact) => ({
+    ref: desktopFactRef(fact),
+    role: fact.role,
+    title: fact.title ?? fact.name ?? null,
+    value: fact.value ?? fact.text ?? null,
+    ...(fact.x != null && fact.y != null && fact.w != null && fact.h != null
+      ? { bounds: { x: fact.x, y: fact.y, w: fact.w, h: fact.h } } : {}),
+  }));
+}
+
+/** In-memory, process-scoped ref store. It is deliberately not a disk
+ * refmap: an MCP server owns one live desktop session and the store is
+ * bounded, discarded on exit, and never treated as a durable credential. */
+class DesktopSnapshotStore {
+  constructor() {
+    this.records = new Map();
+    this.latest = new Map();
+    this.sequence = 0;
+  }
+
+  aliases(args, snapshot) {
+    const out = [];
+    const pid = Number.isFinite(Number(snapshot?.pid)) ? Number(snapshot.pid) : Number.isFinite(Number(args?.pid)) ? Number(args.pid) : null;
+    if (pid !== null) out.push(`pid:${pid}`);
+    const name = args?.name ?? snapshot?.app;
+    if (name) out.push(`name:${String(name).toLowerCase()}`);
+    if (args?.front === true || (!args?.pid && !args?.name)) out.push("front");
+    return [...new Set(out)];
+  }
+
+  capture(args, snapshot) {
+    const id = `s${(++this.sequence).toString(36)}${Date.now().toString(36)}`;
+    const facts = Array.isArray(snapshot?.ref_facts)
+      ? snapshot.ref_facts.map((fact) => ({ ...fact, ref: desktopFactRef(fact) })).filter((fact) => fact.ref)
+      : [];
+    const hasFacts = facts.length > 0;
+    const complete = snapshot?.complete === true;
+    const record = {
+      id,
+      facts,
+      hasFacts,
+      complete,
+      identityProven: hasFacts && complete,
+      target: desktopTargetArgs({ ...args, pid: snapshot?.pid ?? args?.pid, name: args?.name }),
+      maxNodes: axBudget(args?.max_nodes, 250),
+      maxDepth: axBudget(args?.max_depth, 10, { min: 0, max: 50 }),
+      snapshot: { ...(snapshot ?? {}), ref_facts: facts },
+      public: null,
+      createdAt: Date.now(),
+    };
+    const { ref_facts: _internal, ...publicSnapshot } = snapshot ?? {};
+    // Linux keeps its rich node array for direct-driver callers. The MCP
+    // payload is intentionally compact: the same facts are already rendered
+    // in text and retained privately for identity-safe ref resolution.
+    if (Array.isArray(publicSnapshot.nodes)) publicSnapshot.nodes = publicSnapshot.nodes.length;
+    record.public = {
+      ...publicSnapshot,
+      snapshot_id: id,
+      ...(hasFacts ? { identity_proven: record.identityProven, ...(record.identityProven ? {} : { identity_unproven: true }) } : {}),
+    };
+    this.records.set(id, record);
+    for (const alias of this.aliases(args, snapshot)) this.latest.set(alias, id);
+    while (this.records.size > 32) {
+      const oldest = this.records.keys().next().value;
+      if (!oldest) break;
+      this.records.delete(oldest);
+    }
+    return record;
+  }
+
+  get(args = {}) {
+    if (args.snapshot_id) return this.records.get(String(args.snapshot_id)) ?? null;
+    const pid = Number.isFinite(Number(args.pid)) ? Number(args.pid) : null;
+    const aliases = pid !== null ? [`pid:${pid}`] : [args.name ? `name:${String(args.name).toLowerCase()}` : null, args.front === true ? "front" : null].filter(Boolean);
+    for (const alias of aliases) {
+      const id = this.latest.get(alias);
+      if (id && this.records.has(id)) return this.records.get(id);
+    }
+    return null;
+  }
+
+  public(record) { return record?.public ?? null; }
 }
 
 /** `desktop` resolves once (the macOS driver is the one async case). */
@@ -113,6 +248,94 @@ export async function createServer({ controller = new Controller(), desktop, sol
   });
 
   const byName = new Map(tools.map((t) => [t.name, t]));
+  const snapshots = new DesktopSnapshotStore();
+
+  function captureSnapshot(args, snapshot) {
+    return snapshots.capture(args, snapshot);
+  }
+
+  /** Resolve a model-facing ref against fresh native evidence. The native
+   * drivers still keep their direct path API for compatibility, but the MCP
+   * surface takes the safer route: a complete capture must prove one stable
+   * identity, and the fresh tree must contain exactly one matching identity. */
+  async function resolveDesktopRef(d, args, op) {
+    const record = snapshots.get(args);
+    if (!record && args.snapshot_id) {
+      throw new AxError("STALE_REF", `snapshot "${args.snapshot_id}" is no longer retained`, {
+        hint: "Take a fresh ax_desktop_ax_snapshot and use its snapshot_id.",
+        retry: "reobserve",
+        facts: { kind: "saved_ref_absent", snapshot_id: args.snapshot_id, ref: args.ref },
+      });
+    }
+    if (!record) {
+      throw new AxError("STALE_REF", `ref "${args.ref}" has no retained desktop snapshot proof`, {
+        hint: "Observe the target with ax_desktop_ax_snapshot or ax_desktop_ax_find, then act on the returned ref.",
+        retry: "reobserve",
+        facts: { kind: "identity_not_unique", complete: false, ref: args.ref },
+      });
+    }
+    // Test doubles and legacy third-party drivers may expose only rendered
+    // text. Preserve their compatibility path; platform drivers in this
+    // repository always provide ref_facts and therefore take the strict path.
+    if (!record.hasFacts) return { args, strict: false };
+    if (!record.identityProven) {
+      throw new AxError("AMBIGUOUS_TARGET", `ref "${args.ref}" came from an incomplete desktop snapshot`, {
+        hint: "Take a fresh ax_desktop_ax_snapshot with a larger max_nodes/max_depth budget before acting.",
+        retry: "reobserve",
+        facts: { kind: "identity_not_unique", complete: false, snapshot_id: record.id, ref: args.ref },
+      });
+    }
+    const saved = record.facts.find((fact) => fact.ref === args.ref);
+    if (!saved) {
+      throw new AxError("STALE_REF", `ref "${args.ref}" is not present in snapshot ${record.id}`, {
+        hint: "Take a fresh ax_desktop_ax_snapshot and use a ref from it.",
+        retry: "reobserve",
+        facts: { kind: "saved_ref_absent", snapshot_id: record.id, ref: args.ref },
+      });
+    }
+    const live = await d.axSnapshot({
+      ...record.target,
+      // Re-resolution is an identity proof, not a display of a partial tree.
+      // Use a generous bounded read; a still-incomplete answer is refused.
+      maxNodes: 2000,
+      maxDepth: 50,
+    });
+    const liveFacts = Array.isArray(live?.ref_facts) ? live.ref_facts : [];
+    if (live.complete !== true || !liveFacts.length) {
+      throw new AxError("AMBIGUOUS_TARGET", `live desktop identity for ref "${args.ref}" could not be proven`, {
+        hint: "Retry after the app settles, or increase the observation budget.",
+        retry: "retry",
+        facts: { kind: "identity_not_unique", complete: false, snapshot_id: record.id, ref: args.ref },
+      });
+    }
+    const candidates = liveFacts.filter((fact) => sameDesktopIdentity(saved, fact));
+    if (candidates.length === 0) {
+      throw new AxError("STALE_REF", `ref "${args.ref}" no longer identifies a live element`, {
+        hint: "The UI changed under the ref; take a fresh ax_desktop_ax_snapshot.",
+        retry: "reobserve",
+        facts: { kind: "saved_ref_absent", snapshot_id: record.id, ref: args.ref, complete: true },
+      });
+    }
+    if (candidates.length > 1) {
+      throw new AxError("AMBIGUOUS_TARGET", `ref "${args.ref}" matches ${candidates.length} live elements`, {
+        hint: "Use a ref whose stable identity is unique; identical native twins are intentionally refused.",
+        retry: "reobserve",
+        facts: { kind: "saved_ref_ambiguous", snapshot_id: record.id, ref: args.ref, candidates: candidates.map(desktopFactRef), complete: true },
+      });
+    }
+    const resolvedRef = desktopFactRef(candidates[0]);
+    if (!resolvedRef) {
+      throw new AxError("STALE_REF", `live element for ref "${args.ref}" has no actionable ref`, {
+        hint: "Take a fresh desktop snapshot.", retry: "reobserve", facts: { kind: "saved_ref_absent", snapshot_id: record.id, ref: args.ref },
+      });
+    }
+    return { args: { ...args, ref: resolvedRef }, target: record.target, strict: true, snapshot_id: record.id, op };
+  }
+
+  function desktopFindResult(record, query, role) {
+    const matches = desktopMatchRows(record?.snapshot ?? {}, query, role);
+    return { found: matches.length > 0, query: String(query ?? ""), ...(role ? { role } : {}), matches, snapshot_id: record?.id, complete: record?.public?.complete === true, snapshot: record?.public };
+  }
 
   async function handleRequest(msg) {
     const { id, method, params = {} } = msg;
@@ -238,18 +461,19 @@ export async function createServer({ controller = new Controller(), desktop, sol
         if (treeUsable) {
           try {
             snapshot = await d.axSnapshot({
-              pid: args.pid,
-              name: args.name,
-              front: args.front,
+              ...desktopTargetArgs(args),
               maxNodes: args.max_nodes,
               maxDepth: args.max_depth,
+              maxSiblings: args.max_siblings,
+              deadlineMs: args.deadline_ms,
             });
           } catch (error) {
             treeError = desktopTreeError(error);
           }
         }
         if (snapshot) {
-          let payload = filterDesktopSnapshot({ mode: "accessibility-tree", ...snapshot }, args.find);
+          const record = captureSnapshot(args, snapshot);
+          let payload = filterDesktopSnapshot({ mode: "accessibility-tree", ...record.public }, args.find);
           const content = [{ type: "text", text: JSON.stringify(payload) }];
           if (args.include_screenshot) {
             try {
@@ -316,21 +540,68 @@ export async function createServer({ controller = new Controller(), desktop, sol
       case "activate":
         return { content: [{ type: "text", text: JSON.stringify(await d.activate({ title: args.title, hwnd: args.hwnd, pid: args.pid, windowId: args.window_id })) }] };
       case "ax_snapshot": {
-        const snap = await d.axSnapshot({ pid: args.pid, name: args.name, front: args.front, maxNodes: args.max_nodes, maxDepth: args.max_depth });
-        const payload = filterDesktopSnapshot(snap, args.find);
+        const snap = await d.axSnapshot({ ...desktopTargetArgs(args), maxNodes: args.max_nodes, maxDepth: args.max_depth, maxSiblings: args.max_siblings, deadlineMs: args.deadline_ms });
+        const record = captureSnapshot(args, snap);
+        const payload = filterDesktopSnapshot(record.public, args.find);
         return { content: [{ type: "text", text: JSON.stringify(payload) }] };
       }
-      case "ax_read":
-        return { content: [{ type: "text", text: JSON.stringify(await d.axRead({ ref: args.ref, pid: args.pid, name: args.name, front: args.front })) }] };
-      case "ax_click":
-        return { content: [{ type: "text", text: JSON.stringify(await d.axClick({ ref: args.ref, pid: args.pid, name: args.name, front: args.front, fallbackToCoords: args.fallback_to_coords })) }] };
-      case "ax_set":
-        return { content: [{ type: "text", text: JSON.stringify(await d.axSet({ ref: args.ref, value: args.value, pid: args.pid, name: args.name, front: args.front })) }] };
+      case "ax_find": {
+        const snap = await d.axSnapshot({ ...desktopTargetArgs(args), maxNodes: args.max_nodes, maxDepth: args.max_depth, maxSiblings: args.max_siblings, deadlineMs: args.deadline_ms });
+        const record = captureSnapshot(args, snap);
+        return { content: [{ type: "text", text: JSON.stringify(desktopFindResult(record, args.query, args.role)) }] };
+      }
+      case "ax_wait": {
+        const timeout = axBudget(args.timeout_ms, 5000, { min: 0, max: 30_000 });
+        const interval = axBudget(args.interval_ms, 150, { min: 10, max: 2000 });
+        const started = Date.now();
+        let last = null;
+        let lastError = null;
+        while (true) {
+          try {
+            const snap = await d.axSnapshot({ ...desktopTargetArgs(args), maxNodes: args.max_nodes, maxDepth: args.max_depth, maxSiblings: args.max_siblings, deadlineMs: args.deadline_ms });
+            const record = captureSnapshot(args, snap);
+            last = desktopFindResult(record, args.query, args.role);
+            if (last.found) {
+              return { content: [{ type: "text", text: JSON.stringify({ ...last, elapsed_ms: Date.now() - started }) }] };
+            }
+            lastError = null;
+          } catch (error) {
+            lastError = desktopTreeError(error);
+          }
+          const elapsed = Date.now() - started;
+          if (elapsed >= timeout) {
+            throw new AxError("TIMEOUT", `desktop wait timed out after ${elapsed}ms`, {
+              retry: "retry",
+              facts: { query: String(args.query ?? ""), elapsed_ms: elapsed, ...(args.role ? { role: args.role } : {}), ...(last ? { last_snapshot: last } : {}), ...(lastError ? { observation_error: lastError } : {}) },
+            });
+          }
+          await new Promise((resolve) => setTimeout(resolve, Math.min(interval, timeout - elapsed)));
+        }
+      }
+      case "ax_read": {
+        const resolved = await resolveDesktopRef(d, args, "read");
+        const result = await d.axRead({ ref: resolved.args.ref, ...(resolved.strict ? resolved.target : desktopTargetArgs(args)) });
+        return { content: [{ type: "text", text: JSON.stringify(resolved.strict ? { ...result, identity: "verified", snapshot_id: resolved.snapshot_id } : result) }] };
+      }
+      case "ax_click": {
+        const resolved = await resolveDesktopRef(d, args, "click");
+        const result = await d.axClick({ ref: resolved.args.ref, ...(resolved.strict ? resolved.target : desktopTargetArgs(args)), fallbackToCoords: args.fallback_to_coords });
+        return { content: [{ type: "text", text: JSON.stringify(resolved.strict ? { ...result, identity: "verified", snapshot_id: resolved.snapshot_id } : result) }] };
+      }
+      case "ax_set": {
+        const resolved = await resolveDesktopRef(d, args, "set");
+        const result = await d.axSet({ ref: resolved.args.ref, value: args.value, ...(resolved.strict ? resolved.target : desktopTargetArgs(args)) });
+        return { content: [{ type: "text", text: JSON.stringify(resolved.strict ? { ...result, identity: "verified", snapshot_id: resolved.snapshot_id } : result) }] };
+      }
       case "ax_action":
         if (typeof d.axAction !== "function") {
           throw new AxError("COMMAND_REJECTED", "This desktop accessibility driver does not expose semantic actions.", { retry: "never" });
         }
-        return { content: [{ type: "text", text: JSON.stringify(await d.axAction({ ref: args.ref, action: args.action, pid: args.pid, name: args.name, front: args.front })) }] };
+        {
+          const resolved = await resolveDesktopRef(d, args, "action");
+          const result = await d.axAction({ ref: resolved.args.ref, action: args.action, ...(resolved.strict ? resolved.target : desktopTargetArgs(args)) });
+          return { content: [{ type: "text", text: JSON.stringify(resolved.strict ? { ...result, identity: "verified", snapshot_id: resolved.snapshot_id } : result) }] };
+        }
       case "drag":
         return { content: [{ type: "text", text: JSON.stringify(await d.drag({ from: args.from, to: args.to, steps: args.steps, interval_ms: args.interval_ms })) }] };
       default:

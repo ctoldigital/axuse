@@ -477,6 +477,28 @@ test("macOS AX set verifies read-back and reports mismatches; non-writable is ty
   await assert.rejects(() => d.axSet({ ref: "ax1.1", value: "x", pid: 1 }), (e) => e.code === "COMMAND_REJECTED" && /not AX-writable/.test(e.message) === true);
 });
 
+test("macOS AX semantic actions return idempotent postconditions", async () => {
+  const seen = [];
+  const d = new MacDriver({ runFn: async (file, args) => {
+    seen.push(args.at(-1));
+    return JSON.stringify({ ok: true, verified: true, via: "AXFocused", state_before: { focused: false }, state_after: { focused: true } });
+  } });
+  const focused = await d.axAction({ ref: "ax1.1", action: "focus", pid: 1 });
+  assert.equal(focused.disposition, "delivered_verified");
+  assert.equal(focused.action, "focus");
+  assert.match(seen[0], /action = String\("focus"\)/);
+
+  const already = new MacDriver({ runFn: async () => JSON.stringify({ ok: true, satisfied: true, verified: true, state_before: { checked: true }, state_after: { checked: true } }) });
+  const noOp = await already.axAction({ ref: "ax1.1", action: "check", pid: 1 });
+  assert.equal(noOp.action_sent, "not_needed");
+  assert.equal(noOp.disposition, "satisfied_without_delivery");
+
+  const unavailable = new MacDriver({ runFn: async () => JSON.stringify({ ok: false, error: "action_unavailable", detail: "no AXPress", actions: [] }) });
+  await assert.rejects(() => unavailable.axAction({ ref: "ax1.1", action: "select", pid: 1 }), (e) => e.code === "COMMAND_REJECTED" && /semantic action/.test(e.message));
+  const failed = new MacDriver({ runFn: async () => JSON.stringify({ ok: false, error: "postcondition_failed", detail: "state stayed false" }) });
+  await assert.rejects(() => failed.axAction({ ref: "ax1.1", action: "expand", pid: 1 }), (e) => e.code === "DESKTOP_OP_FAILED" && e.sideEffect === "uncertain");
+});
+
 test("macOS AX scripts inject targets safely ($-sequences and quotes never corrupt the script)", async () => {
   const seen = [];
   const d = new MacDriver({ runFn: async (file, args) => {

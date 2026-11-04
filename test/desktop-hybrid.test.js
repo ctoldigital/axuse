@@ -114,3 +114,81 @@ test("desktop hybrid observer also works with a capture-only driver", async (t) 
   assert.equal(payload.tree_error.code, "AX_UNAVAILABLE");
   assert.equal(response.result.content[1].type, "image");
 });
+
+test("native find/wait return compact evidence and bounded timeout facts", async (t) => {
+  let reads = 0;
+  const driver = {
+    async axCapable() { return true; },
+    async axSnapshot() {
+      reads++;
+      const ready = reads > 1;
+      return {
+        app: "Demo", pid: 9, complete: true,
+        ref_facts: [{ path: "0", role: "window", title: "Demo" }, ...(ready ? [{ path: "0/0", role: "button", title: "Ready", x: 2, y: 3, w: 40, h: 20 }] : [])],
+        text: ready ? 'window "Demo" [ref=ax1]\n  button "Ready" [act] [ref=ax1.1]' : 'window "Demo" [ref=ax1]',
+      };
+    },
+  };
+  const h = await startHarness(driver);
+  t.after(() => h.close());
+
+  const found = await h.call("tools/call", { name: "ax_desktop_ax_find", arguments: { query: "ready", pid: 9 } });
+  const foundPayload = JSON.parse(found.result.content[0].text);
+  assert.equal(foundPayload.found, false, "the first find sees the pre-ready state");
+  assert.equal(foundPayload.complete, true);
+
+  const waited = await h.call("tools/call", { name: "ax_desktop_ax_wait", arguments: { query: "ready", pid: 9, timeout_ms: 500, interval_ms: 10 } });
+  const waitedPayload = JSON.parse(waited.result.content[0].text);
+  assert.equal(waitedPayload.found, true);
+  assert.equal(waitedPayload.matches[0].ref, "ax1.1");
+  assert.equal(typeof waitedPayload.snapshot_id, "string");
+});
+
+test("native MCP refs refuse an ambiguous twin before dispatch", async (t) => {
+  let actions = 0;
+  let reads = 0;
+  const driver = {
+    async axCapable() { return true; },
+    async axSnapshot() {
+      reads++;
+      const facts = reads === 1
+        ? [{ path: "0", role: "window", title: "Demo" }, { path: "0/0", role: "button", title: "Run" }]
+        : [{ path: "0", role: "window", title: "Demo" }, { path: "0/0", role: "button", title: "Run" }, { path: "0/1", role: "button", title: "Run" }];
+      return { app: "Demo", pid: 10, complete: true, ref_facts: facts, text: facts.map((f) => `${f.role} "${f.title}"`).join("\n") };
+    },
+    async axClick() { actions++; return { action_sent: "sent" }; },
+  };
+  const h = await startHarness(driver);
+  t.after(() => h.close());
+  const snap = await h.call("tools/call", { name: "ax_desktop_ax_snapshot", arguments: { pid: 10 } });
+  const snapshotId = JSON.parse(snap.result.content[0].text).snapshot_id;
+  const action = await h.call("tools/call", { name: "ax_desktop_ax_click", arguments: { ref: "ax1.1", snapshot_id: snapshotId, pid: 10 } });
+  assert.equal(action.result.isError, true);
+  const error = JSON.parse(action.result.content[0].text);
+  assert.equal(error.code, "AMBIGUOUS_TARGET");
+  assert.equal(error.kind, "saved_ref_ambiguous");
+  assert.equal(actions, 0, "the ambiguous ref was refused before the side effect");
+});
+
+test("native MCP refs survive a sibling relayout when identity remains unique", async (t) => {
+  const dispatched = [];
+  let reads = 0;
+  const driver = {
+    async axCapable() { return true; },
+    async axSnapshot() {
+      reads++;
+      const facts = reads === 1
+        ? [{ path: "0", role: "window", title: "Demo" }, { path: "0/0", role: "button", title: "Run" }, { path: "0/1", role: "button", title: "Other" }]
+        : [{ path: "0", role: "window", title: "Demo" }, { path: "0/0", role: "button", title: "Other" }, { path: "0/1", role: "button", title: "Run" }];
+      return { app: "Demo", pid: 11, complete: true, ref_facts: facts, text: facts.map((f) => `${f.role} "${f.title}"`).join("\n") };
+    },
+    async axClick(args) { dispatched.push(args); return { action_sent: "sent" }; },
+  };
+  const h = await startHarness(driver);
+  t.after(() => h.close());
+  const snap = await h.call("tools/call", { name: "ax_desktop_ax_snapshot", arguments: { pid: 11 } });
+  const snapshotId = JSON.parse(snap.result.content[0].text).snapshot_id;
+  const action = await h.call("tools/call", { name: "ax_desktop_ax_click", arguments: { ref: "ax1.1", snapshot_id: snapshotId, pid: 11 } });
+  assert.equal(action.result.isError, undefined);
+  assert.equal(dispatched[0].ref, "ax1.2", "the live ref was updated after the sibling moved");
+});

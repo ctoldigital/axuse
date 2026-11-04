@@ -16,6 +16,8 @@ export const Codes = Object.freeze({
   NO_BROWSER: "NO_BROWSER", // nothing open yet → ax_open first
   NO_TAB: "NO_TAB",
   REF_NOT_FOUND: "REF_NOT_FOUND", // ref is from a stale observation → re-observe
+  STALE_REF: "STALE_REF", // native ref identity no longer matches its capture
+  AMBIGUOUS_TARGET: "AMBIGUOUS_TARGET", // native ref matches zero-or-many identities
   STALE_STATE: "STALE_STATE", // caller state_id predates current page state → re-observe
   ELEMENT_HIDDEN: "ELEMENT_HIDDEN",
   BAD_COORDS: "BAD_COORDS",

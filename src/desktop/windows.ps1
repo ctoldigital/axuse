@@ -350,6 +350,7 @@ function New-AxCacheRequest {
   $req.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
   $req.Add([System.Windows.Automation.AutomationElement]::IsKeyboardFocusableProperty)
   $req.Add([System.Windows.Automation.AutomationElement]::ClassNameProperty)
+  $req.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
   $req.Add([System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty)
   $req.Add([System.Windows.Automation.ValuePattern]::Pattern)
   $req.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
@@ -409,7 +410,13 @@ function Get-ElementHwnd($el) {
 # reads return nothing while a request is active (verified live).
 function Convert-AxRow($el, $path, $parentIdx, $hwndCollector) {
   $title = ''
+  $className = ''
+  $automationId = ''
+  $nativeWindowHandle = 0
   try { $title = [string]$el.Cached.Name } catch {}
+  try { $className = [string]$el.Cached.ClassName } catch {}
+  try { $automationId = [string]$el.Cached.AutomationId } catch {}
+  try { $nativeWindowHandle = [int64]$el.Cached.NativeWindowHandle } catch {}
   if ($title.Length -gt 120) { $title = $title.Substring(0, 117) + '...' }
   $roleName = Get-CachedRole $el
   $value = $null
@@ -427,6 +434,9 @@ function Convert-AxRow($el, $path, $parentIdx, $hwndCollector) {
   try { $bounds = Convert-Bounds $el.Cached.BoundingRectangle } catch {}
   $row = [ordered]@{ path = $path; p = $parentIdx; role = $roleName }
   if ($title) { $row.title = $title }
+  if ($className) { $row.class_name = $className }
+  if ($automationId) { $row.automation_id = $automationId }
+  if ($nativeWindowHandle) { $row.native_window_handle = $nativeWindowHandle }
   if ($null -ne $value -and $value -ne '') {
     if ($value.Length -gt 200) { $value = $value.Substring(0, 197) + '...' }
     $row.value = $value
@@ -483,6 +493,13 @@ function Invoke-AxSnapshot($req) {
   $truncatedChildren = 0
   $hitMaxNodes = $false
   $hitMaxDepth = $false
+  $maxSiblings = if ($null -ne $req.max_siblings) { [Math]::Max(1, [int]$req.max_siblings) } else { 10000 }
+  $deadlineMs = if ($null -ne $req.deadline_ms) { [Math]::Max(100, [int]$req.deadline_ms) } else { 10000 }
+  $hitMaxSiblings = $false
+  $hitDeadline = $false
+  $walkFailures = New-Object System.Collections.ArrayList
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $seenRuntimeIds = New-Object 'System.Collections.Generic.HashSet[string]'
   $cache = New-AxCacheRequest
   [void]$cache.Activate()
   try {
@@ -498,20 +515,34 @@ function Invoke-AxSnapshot($req) {
       if ($null -ne $winEl) { $queue.Enqueue(@{ el = $winEl; depth = 1; path = "0/$wi"; parent = 0 }) }
     }
     while ($queue.Count -gt 0) {
+      if ($clock.ElapsedMilliseconds -ge $deadlineMs) { $hitDeadline = $true; break }
       $item = $queue.Dequeue()
+      try {
+        $rid = (($item.el.GetRuntimeId() | ForEach-Object { [string]$_ }) -join '.')
+        if ($rid -and -not $seenRuntimeIds.Add($rid)) { continue }
+      } catch {}
       $idx = $nodes.Count
       [void]$nodes.Add((Convert-AxRow $item.el $item.path $item.parent $hwndCollector))
       if ($nodes.Count -ge $maxNodes) { $hitMaxNodes = $true; break }
       if ($item.depth -ge $maxDepth) { $hitMaxDepth = $true; continue }
-      $ci = 0
-      foreach ($child in @($item.el.FindAll($kidsScope, $anyCond))) {
+      $children = @()
+      try { $children = @($item.el.FindAll($kidsScope, $anyCond)) }
+      catch {
+        if ($walkFailures.Count -lt 32) { [void]$walkFailures.Add([ordered]@{ path = $item.path; error = $_.Exception.Message }) }
+        continue
+      }
+      if ($children.Count -gt $maxSiblings) {
+        $hitMaxSiblings = $true
+        $truncatedChildren += ($children.Count - $maxSiblings)
+      }
+      $childLimit = [Math]::Min($children.Count, $maxSiblings)
+      for ($childIndex = 0; $childIndex -lt $childLimit; $childIndex++) {
+        $child = $children[$childIndex]
         if ($nodes.Count + $queue.Count -ge $maxNodes) {
-          $truncatedChildren++
-          $ci++
-          continue
+          $truncatedChildren += ($children.Count - $childIndex)
+          break
         }
-        $queue.Enqueue(@{ el = $child; depth = $item.depth + 1; path = "$($item.path)/$ci"; parent = $idx })
-        $ci++
+        $queue.Enqueue(@{ el = $child; depth = $item.depth + 1; path = "$($item.path)/$childIndex"; parent = $idx })
       }
     }
   } finally { $cache.Pop() }
@@ -526,6 +557,9 @@ function Invoke-AxSnapshot($req) {
     truncated_children = $truncatedChildren
     hit_max_nodes = $hitMaxNodes
     hit_max_depth = $hitMaxDepth
+    hit_max_siblings = $hitMaxSiblings
+    hit_deadline = $hitDeadline
+    walk_failures = @($walkFailures)
   }
 }
 

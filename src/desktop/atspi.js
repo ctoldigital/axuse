@@ -13,6 +13,7 @@
  *     Name/ChildCount/Description are D-Bus PROPERTIES (the old GetX
  *     methods do not exist on current registries)
  *   - Component.GetExtents(coordType 0) → (iiii) screen-absolute bounds
+ *   - Component.ScrollToPoint(coordType, x, y) → b for semantic scroll-to
  *   - Action: nActions property, GetActionName(i), DoAction(i)
  *   - Text: GetCharCount, GetText(start, end); EditableText.SetTextContents
  *   - Value: current/minimum/maximum as variants
@@ -171,6 +172,14 @@ export class AtspiClient {
    * useful evidence for the latter. */
   async grabFocus(ref) {
     const out = await this.bus.call(ref[0], ref[1], "org.a11y.atspi.Component", "GrabFocus", "", []);
+    return out.length === 0 ? true : !!out[0];
+  }
+
+  /** Scroll the element's containing surface so its screen point is visible.
+   * AT-SPI has no universal visibility read-back, so callers report delivery
+   * as unverified and re-observe if they need proof. */
+  async scrollToPoint(ref, x, y) {
+    const out = await this.bus.call(ref[0], ref[1], "org.a11y.atspi.Component", "ScrollToPoint", "uii", [0, Math.round(x), Math.round(y)]);
     return out.length === 0 ? true : !!out[0];
   }
 

@@ -98,6 +98,8 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
           front: { type: "boolean", description: "Observe the frontmost app (default when pid/name are absent)." },
           max_nodes: { type: "number", minimum: 1, maximum: 2000, description: "Accessibility node budget (default 250)." },
           max_depth: { type: "number", minimum: 0, maximum: 50, description: "Accessibility depth budget (default 10)." },
+          max_siblings: { type: "number", minimum: 1, maximum: 10000, description: "Per-parent child budget (default 10000); exceeding it makes complete=false." },
+          deadline_ms: { type: "number", minimum: 100, maximum: 60000, description: "Native tree walk deadline (default 10000)." },
           find: { type: "string", description: "Return only tree lines containing this text (case-insensitive)." },
           include_screenshot: { type: "boolean", description: "Attach a budgeted screenshot as a visual cross-check when the tree succeeds (default false)." },
           x: { type: "number", description: "Screenshot crop left in screen_info coordinates (fallback or include_screenshot)." },
@@ -205,7 +207,7 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
     },
     ...((axCapable) ? [{
       name: "ax_desktop_ax_snapshot",
-      description: "STRUCTURE-FIRST desktop snapshot (Windows UIA + MSAA / macOS System Events / Linux AT-SPI): the app's accessibility tree as text with roles, titles, values, bounds and live refs — the desktop twin of ax_observe. Pick the app by pid (from ax_desktop_windows), exact name, or front:true for the active app. Budgeted (250 nodes / depth 10 defaults; truncation reported as facts). Refs re-resolve live at action time; act with ax_desktop_ax_click / set / read. Pass find:\"text\" to return only matching lines.",
+      description: "STRUCTURE-FIRST desktop snapshot (Windows UIA + MSAA / macOS System Events / Linux AT-SPI): the app's accessibility tree as text with roles, titles, values, bounds and live refs — the desktop twin of ax_observe. Pick the app by pid (from ax_desktop_windows), exact name, or front:true for the active app. Budgeted (250 nodes / depth 10 defaults; truncation and identity proof are reported as facts). MCP ref actions re-read a complete tree and refuse stale or ambiguous twins before dispatch. Pass find:\"text\" to return only matching lines.",
       inputSchema: {
         type: "object",
         properties: {
@@ -214,18 +216,53 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
           front: { type: "boolean", description: "Snapshot the frontmost app (default true when pid/name absent)." },
           max_nodes: { type: "number", minimum: 1, maximum: 2000, description: "Node budget (default 250)." },
           max_depth: { type: "number", minimum: 0, maximum: 50, description: "Depth budget (default 10)." },
+          max_siblings: { type: "number", minimum: 1, maximum: 10000 },
+          deadline_ms: { type: "number", minimum: 100, maximum: 60000 },
           find: { type: "string", description: "Return only tree lines containing this text (case-insensitive)." },
         },
         additionalProperties: false,
       },
       _op: "ax_snapshot",
     }, {
-      name: "ax_desktop_ax_click",
-      description: "Click a native UI element by ref from ax_desktop_ax_snapshot — headless first: UIA patterns (Invoke/SelectionItem/Toggle/ExpandCollapse) on Windows, AXPress on macOS, AT-SPI actions on Linux, MSAA default action for bridged Win32/WinForms elements; falls back to one trusted OS click at the element's live center when an app refuses programmatic action. Refs are stale → typed REF_NOT_FOUND with a reobserve hint.",
+      name: "ax_desktop_ax_find",
+      description: "Find native desktop elements by accessible text/name/value and optional role. Returns compact match objects with refs, bounds, the snapshot_id and complete/identity facts. Use this when you need a control without spending model tokens on the whole tree; act only on a returned ref.",
       inputSchema: {
         type: "object",
         properties: {
-          ref: { type: "string", description: "Ref from ax_desktop_ax_snapshot (e.g. ax1.4.2)." },
+          query: { type: "string", description: "Case-insensitive text/name/value substring; empty matches all observed nodes." },
+          role: { type: "string", description: "Optional native role filter, e.g. button, checkbox, textfield." },
+          pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
+          max_nodes: { type: "number", minimum: 1, maximum: 2000 }, max_depth: { type: "number", minimum: 0, maximum: 50 },
+          max_siblings: { type: "number", minimum: 1, maximum: 10000 }, deadline_ms: { type: "number", minimum: 100, maximum: 60000 },
+        },
+        required: ["query"], additionalProperties: false,
+      },
+      _op: "ax_find",
+    }, {
+      name: "ax_desktop_ax_wait",
+      description: "Wait for native desktop accessibility evidence: repeatedly snapshots until query text/name/value (and optional role) appears, then returns the verified match and snapshot. Bounded timeout with typed TIMEOUT and the last observation; useful after launch, navigation, menu open, and async dialogs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Case-insensitive text/name/value substring to wait for." },
+          role: { type: "string", description: "Optional native role filter." },
+          timeout_ms: { type: "number", minimum: 0, maximum: 30000, description: "Overall wait budget (default 5000)." },
+          interval_ms: { type: "number", minimum: 10, maximum: 2000, description: "Polling interval (default 150)." },
+          pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
+          max_nodes: { type: "number", minimum: 1, maximum: 2000 }, max_depth: { type: "number", minimum: 0, maximum: 50 },
+          max_siblings: { type: "number", minimum: 1, maximum: 10000 }, deadline_ms: { type: "number", minimum: 100, maximum: 60000 },
+        },
+        required: ["query"], additionalProperties: false,
+      },
+      _op: "ax_wait",
+    }, {
+      name: "ax_desktop_ax_click",
+      description: "Click a native UI element by ref from ax_desktop_ax_snapshot or ax_desktop_ax_find — MCP verifies the ref against a fresh complete tree and refuses stale/ambiguous identities before dispatch. Headless first: UIA patterns (Invoke/SelectionItem/Toggle/ExpandCollapse) on Windows, AXPress on macOS, AT-SPI actions on Linux, MSAA default action for bridged Win32/WinForms elements; falls back to one trusted OS click at the element's live center when an app refuses programmatic action.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Ref from ax_desktop_ax_snapshot/ax_desktop_ax_find (e.g. ax1.4.2)." },
+          snapshot_id: { type: "string", description: "Optional snapshot_id returned by the observation; omitted uses the latest matching target snapshot." },
           pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
           fallback_to_coords: { type: "boolean", description: "Allow the coordinate fallback (default true)." },
         },
@@ -240,6 +277,7 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
         type: "object",
         properties: {
           ref: { type: "string" },
+          snapshot_id: { type: "string" },
           value: { type: "string" },
           pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
         },
@@ -254,6 +292,7 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
         type: "object",
         properties: {
           ref: { type: "string" },
+          snapshot_id: { type: "string" },
           pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
         },
         required: ["ref"],
@@ -262,11 +301,12 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
       _op: "ax_read",
     }, ...((axActionsCapable) ? [{
       name: "ax_desktop_ax_action",
-      description: "Run an idempotent semantic action on a native element by ref: focus, clear, toggle, check, uncheck, select, expand, collapse, or scroll_to. Uses UIA patterns/MSAA state on Windows and AT-SPI actions on Linux, reports the postcondition, and returns satisfied_without_delivery instead of toggling an already-satisfied state. Unsupported actions fail typed, never claim success.",
+      description: "Run an idempotent semantic action on a native element by ref: focus, clear, toggle, check, uncheck, select, expand, collapse, or scroll_to. MCP verifies ref identity against a fresh complete tree first. Uses UIA patterns/MSAA state on Windows, System Events AX properties/actions on macOS, and AT-SPI actions on Linux; reports the postcondition and returns satisfied_without_delivery instead of toggling an already-satisfied state. Unsupported actions fail typed, never claim success.",
       inputSchema: {
         type: "object",
         properties: {
           ref: { type: "string" },
+          snapshot_id: { type: "string" },
           action: { type: "string", enum: ["focus", "clear", "toggle", "check", "uncheck", "select", "expand", "collapse", "scroll_to"] },
           pid: { type: "number" }, name: { type: "string" }, front: { type: "boolean" },
         },

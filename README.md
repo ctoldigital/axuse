@@ -29,6 +29,10 @@ coordinate and screenshot fallback for apps that expose no usable tree.
 - **Why it is better:** refs are re-resolved live at action time; headless
   semantic actions are preferred, with one trusted coordinate click only when
   needed. Long text uses the clipboard path where supported.
+- **Safety:** the MCP surface keeps a bounded in-memory snapshot proof,
+  re-reads a complete tree before native ref actions, and refuses stale or
+  ambiguous twins instead of clicking a lookalike. `ax_desktop_ax_find` and
+  `ax_desktop_ax_wait` keep long native workflows compact.
 - **Get started:** enable the platform desktop driver, then use the
   [desktop tool surface](#tool-surface).
 
@@ -294,15 +298,19 @@ tree when readable and automatically returns a budgeted screenshot with an
 explicit `mode:"screenshot-fallback"` when an app has no usable tree; set
 `include_screenshot:true` for a visual cross-check. The underlying
 `ax_desktop_ax_snapshot` returns the tree as text with live refs, budgeted,
-with an optional `find:"text"` filter. `ax_desktop_ax_click` uses headless
+with an optional `find:"text"` filter and a `snapshot_id`/identity-proof fact.
+`ax_desktop_ax_find` returns compact native matches and
+`ax_desktop_ax_wait` polls for an accessible condition with a bounded typed
+timeout. `ax_desktop_ax_click` uses headless
 pattern actions first, then a trusted coordinate fallback;
 `ax_desktop_ax_set` is read-back-verified and `ax_desktop_ax_read` refreshes a
 known ref. On drivers that expose semantic patterns (`ax_desktop_ax_action`),
 idempotent `check`/`uncheck`, `expand`/`collapse`, `focus`, `clear`, `select`,
-and `scroll_to` report their postcondition instead of assuming delivery. Same
-ref discipline as the browser: refs re-resolve live at action time, stale refs
-fail typed. The separate coordinate/screenshot tools remain available for
-direct visual control.
+and `scroll_to` report their postcondition instead of assuming delivery on all
+three platform AX drivers. The MCP ref discipline additionally proves one
+stable identity in a complete capture and fresh tree before dispatch; stale or
+ambiguous refs fail typed. The separate coordinate/screenshot tools remain
+available for direct visual control and tree-less UIs.
 
 ## The loop the model is guided into
 
