@@ -16,7 +16,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { accessSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ import { locateBrowser, BrowserHandle } from "../src/core/cdp.js";
 import { Controller } from "../src/core/controller.js";
 import { installBridge, uninstallBridge, nativeMessagingDir, EXTENSION_DIR } from "../src/bridge/install.js";
 import { BridgeHub, getBridge } from "../src/bridge/hub.js";
+import { listProfiles } from "../src/bridge/profiles.js";
 
 /** Branded Chrome ignores --load-extension (137+); Edge honors it. */
 function extensionCapableBrowser() {
@@ -44,7 +45,7 @@ function extensionCapableBrowser() {
 }
 
 function browserKind(executable) {
-  if (/Microsoft Edge/i.test(executable)) return "edge";
+  if (/Microsoft[ \\/]Edge|msedge/i.test(executable)) return "edge";
   if (/Chrome for Testing|google-chrome-for-testing/i.test(executable)) return "chrome-for-testing";
   if (/Chromium|\/chromium$/i.test(executable)) return "chromium";
   return "chrome";
@@ -176,6 +177,22 @@ test("extension bridge: install → native messaging → drive the browser", { s
   const profileDir = mkdtempSync(join(tmpdir(), "axuse extension profile-"));
   const manifestDir = join(profileDir, "NativeMessagingHosts");
   let chrome;
+  // Windows keeps the registration in the user's real registry: put back
+  // whatever was there, for every browser, when the test ends.
+  if (process.platform === "win32") {
+    const saved = ["Google\\Chrome", "Microsoft\\Edge"].map((vendor) => {
+      const key = `HKCU\\Software\\${vendor}\\NativeMessagingHosts\\com.axuse.bridge`;
+      const found = spawnSync("reg", ["query", key, "/ve"], { encoding: "utf8" });
+      return { key, value: found.status === 0 ? found.stdout.match(/REG_SZ\s+(.+?)\r?\n/)?.[1] : undefined };
+    });
+    const restore = () => {
+      for (const { key, value } of saved) {
+        if (value) spawnSync("reg", ["add", key, "/ve", "/t", "REG_SZ", "/d", value, "/f"]);
+      }
+    };
+    t.after(restore);
+    process.once("exit", restore);
+  }
   // 1. Register the native messaging host in the directory for the binary
   // under test (Edge, Chromium, or Chrome for Testing on macOS).
   // BrowserHandle uses an isolated --user-data-dir; Chromium resolves the
@@ -244,6 +261,63 @@ test("extension bridge: install → native messaging → drive the browser", { s
   // Events flow from the user's browser through the bridge.
   const ev = await c.execute("events", {});
   assert.ok(Array.isArray(ev.events));
+
+  // A second profile of the same browser, connected at the same time.
+  const second = mkdtempSync(join(tmpdir(), "axuse extension profile2-"));
+  // Outside Windows (one registry entry for all), the host manifest is read
+  // from inside each user-data dir.
+  if (process.platform !== "win32") await installBridge({ browser, manifestDir: join(second, "NativeMessagingHosts") });
+  const other = await BrowserHandle.launch({
+    executablePath: extensionBrowser,
+    headless: true,
+    userDataDir: second,
+    extraArgs: [`--load-extension=${extPath}`],
+  });
+  t.after(async () => {
+    try { await other.dispose(); } finally {
+      try { rmSync(second, { recursive: true, force: true }); } catch {}
+    }
+  });
+  const named = () => listProfiles(bridge.connections()).filter((p) => p.connected && p.id !== p.name && p.browser !== "unknown");
+  for (let i = 0; i < 150 && named().length < 2; i++) await new Promise((r) => setTimeout(r, 200));
+  const [first, added] = named().sort((a, b) => Number(b.default) - Number(a.default));
+  assert.ok(first && added, "both profiles connected with their own ids");
+  const url = `http://127.0.0.1:${srv.address().port}/`;
+  const inSecond = await c.execute("open", { profile: added.name, url, settle_ms: 400 });
+  assert.equal(inSecond.profile, added.name);
+  assert.match(inSecond.observation.text, /button "go"/);
+  const inFirst = await c.execute("open", { backend: "extension", url, settle_ms: 400 });
+  assert.equal(inFirst.profile, first.name, "no profile means the default");
+  const listed = (await c.execute("tabs", {})).tabs.map((x) => x.profile);
+  assert.ok(listed.includes(added.name) && listed.includes(first.name), "tabs say which profile they are in");
+  // The popup, in the real extension: rename, disconnect, reconnect.
+  const popup = await other.createTab("about:blank");
+  const run = async (expression) => (await other.conn.send("Runtime.evaluate",
+    { expression, awaitPromise: true, returnByValue: true }, popup.sessionId)).result.value;
+  const eventually = async (check, what) => {
+    for (let i = 0; i < 100; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.fail(what);
+  };
+  await other.conn.send("Page.navigate", { url: `chrome-extension://${inst.extensionId}/popup.html` }, popup.sessionId);
+  await eventually(() => run(`document.getElementById("name")?.value === ${JSON.stringify(added.name)}`), "popup shows the name");
+  await run(`document.getElementById("name").value = "Client A"; document.getElementById("rename").requestSubmit()`);
+  await eventually(() => named().some((p) => p.name === "Client A"), "popup rename reaches axuse");
+  await run(`document.getElementById("toggle").click()`);
+  await eventually(() => bridge.connections().length === 1, "Disconnect drops only that profile");
+  await eventually(() => run(`document.getElementById("toggle").textContent === "Connect"`), "popup offers Connect");
+  await run(`document.getElementById("toggle").click()`);
+  await eventually(() => bridge.connections().length === 2, "Connect brings it back");
+  added.name = "Client A";
+
+  // Closing one browser leaves the other working.
+  await other.dispose();
+  for (let i = 0; i < 100 && bridge.connections().length > 1; i++) await new Promise((r) => setTimeout(r, 100));
+  const still = await c.execute("observe", { tab_id: inFirst.tab_id, mode: "full" });
+  assert.match(JSON.stringify(still), /bridge fixture/);
+  await assert.rejects(() => c.execute("open", { profile: added.name, url }), /is not connected/);
 
   // close closes OUR tabs — the browser itself keeps running (user's).
   await c.execute("close", { browser: true });

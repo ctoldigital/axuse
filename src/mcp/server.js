@@ -8,6 +8,7 @@
  * stateless adapters, every durable fact lives in the Controller (Codex's
  * native-host pattern / ZCode's host-owned registry).
  */
+import { isBackground } from "../core/window-mode.js";
 import readline from "node:readline";
 import { Controller } from "../core/controller.js";
 import { renderResult } from "./render.js";
@@ -18,7 +19,7 @@ import { renderResult } from "./render.js";
 // is kept minimal and situational guidance is added only when it applies.
 const BASE_INSTRUCTIONS = [
   "axuse: browser control via accessibility snapshots with element refs ([ref=e7]).",
-  "Workflow: ax_open → act on refs → read the diff each action returns (no need to re-observe). Pass the tab_id ax_open returned on every call.",
+  "Workflow: ax_open → act on refs → read the diff each action returns (no need to re-observe). Pass the tab_id ax_open returned on every call.\nWork stays in the background by default; pass background:false only when the user asks to watch or approves taking over the screen.",
   "Forms: ONE ax_fill call with all fields (+submit). Big pages: ax_observe {find:\"text\"}. Lazy feeds: ax_scroll {until:\"text\"}. Source lists: ax_open_many {urls}.",
   "New tabs and JS dialogs opened by an action are reported in its result (answer dialogs with ax_dialog). Screenshots only for canvas pixels.",
 ];
@@ -28,6 +29,9 @@ const SERVER_INSTRUCTIONS =
   "Servers: on a display-less host axuse auto-boots a virtual display and keeps Chrome fully headed (anti-bot-safe) — never pass headless for challenge/anti-bot pages.";
 const PLUGIN_INSTRUCTIONS =
   "Capability plugins contribute extra tools (ax_vault, ax_net, ax_guard, ax_extract, …): ax_plugins lists them with their tool names.";
+
+// Desktop ops that move the real pointer, type, or raise a window.
+const FOREGROUND_OPS = new Set(["click", "type", "press", "wheel", "scroll", "drag", "activate"]);
 
 export function buildInstructions({ solvers = false, plugins = false, server = false } = {}) {
   return [
@@ -443,6 +447,14 @@ export async function createServer({ controller = new Controller(), desktop, sol
     }
     if (!driver) desktopUnavailable();
     const d = driver;
+    // OS mouse and keyboard input lands in whatever is in front, so it cannot
+    // be done in the background: say so instead of taking over the screen.
+    const background = isBackground(args.background);
+    if (background && (FOREGROUND_OPS.has(tool._op) || (tool._op === "ax_action" && args.action === "focus"))) {
+      throw new AxError("COMMAND_REJECTED",
+        `${tool.name} needs the app in the foreground and axuse is working in the background.`,
+        { hint: "Use ax_desktop_ax_click / ax_desktop_ax_set, which work in the background. If that is not possible and the user allows taking over the screen, pass background:false.", retry: "never" });
+    }
     switch (tool._op) {
       case "observe": {
         let snapshot = null;
@@ -533,6 +545,8 @@ export async function createServer({ controller = new Controller(), desktop, sol
         return { content: [{ type: "text", text: JSON.stringify(await d.type(args.text)) }] };
       case "press":
         return { content: [{ type: "text", text: JSON.stringify(await d.press(args.combo)) }] };
+      // The manifest names this op "wheel" (ax_desktop_scroll); "scroll" is kept for older callers.
+      case "wheel":
       case "scroll":
         return { content: [{ type: "text", text: JSON.stringify(await d.wheel(args.dx ?? 0, args.dy ?? 0)) }] };
       case "windows":
@@ -585,7 +599,7 @@ export async function createServer({ controller = new Controller(), desktop, sol
       }
       case "ax_click": {
         const resolved = await resolveDesktopRef(d, args, "click");
-        const result = await d.axClick({ ref: resolved.args.ref, ...(resolved.strict ? resolved.target : desktopTargetArgs(args)), fallbackToCoords: args.fallback_to_coords });
+        const result = await d.axClick({ ref: resolved.args.ref, ...(resolved.strict ? resolved.target : desktopTargetArgs(args)), fallbackToCoords: background ? false : args.fallback_to_coords });
         return { content: [{ type: "text", text: JSON.stringify(resolved.strict ? { ...result, identity: "verified", snapshot_id: resolved.snapshot_id } : result) }] };
       }
       case "ax_set": {

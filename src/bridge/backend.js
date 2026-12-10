@@ -15,6 +15,7 @@
  */
 import { AxError, Codes } from "../core/errors.js";
 import { getBridge } from "./hub.js";
+import { chooseProfile } from "./profiles.js";
 
 /** Domains the controller's event ring and settling rely on. */
 const DOMAINS = ["Page.enable", "Runtime.enable", "Log.enable"];
@@ -22,15 +23,24 @@ const DOMAINS = ["Page.enable", "Runtime.enable", "Log.enable"];
 /** conn-like surface over the bridge (duck-types CdpConnection where the
  *  controller cares: send / onEvent / close / closed). */
 class ExtConn {
-  constructor(bridge) {
-    this.bridge = bridge;
+  constructor(bridge, connId) {
+    this.connId = connId;
     this.handlers = new Set();
     // tabId → detach reason: the debugger detached and the domains must be
     // re-enabled on the next command (re-attach happens in the extension).
     this.detached = new Map();
     // tabId → removal cause ("axuse_close" | "window_closed" | "closed_outside_axuse").
     this.removed = new Map();
+    this.closedFlag = false;
+    this.reconnecting = null;
+    this.listen(bridge);
+  }
+
+  listen(bridge) {
+    this.bridge = bridge;
     this.offRoute = bridge.onEvent((e) => {
+      // Another browser's tab can carry the same tab id.
+      if (this.connId && e.conn && e.conn !== this.connId) return;
       if (e.method === "debugger.detached" && e.sessionId) this.detached.set(e.sessionId, e.params?.reason ?? null);
       if (e.method === "tab.removed" && e.sessionId) {
         this.detached.delete(e.sessionId);
@@ -38,11 +48,28 @@ class ExtConn {
       }
       for (const h of this.handlers) { try { h(e); } catch {} }
     });
-    this.closedFlag = false;
+  }
+
+  /** The process that owned the hub exited: find the new hub (or become it)
+   *  and give this profile's browser a moment to dial in. Tab ids belong to
+   *  the browser, so open tabs stay usable. */
+  async reconnect() {
+    const bridge = await getBridge();
+    this.offRoute?.();
+    this.listen(bridge);
+    await bridge.waitExt(10_000, this.connId).catch(() => {});
   }
 
   get closed() {
     return this.closedFlag;
+  }
+
+  async rpc(method, params, timeoutMs) {
+    if (this.bridge.closed && !this.closedFlag) {
+      this.reconnecting ??= this.reconnect().finally(() => { this.reconnecting = null; });
+    }
+    if (this.reconnecting) await this.reconnecting;
+    return this.bridge.rpc(method, params, timeoutMs, this.connId);
   }
 
   async send(method, params, sessionId) {
@@ -65,7 +92,7 @@ class ExtConn {
     }
     let res;
     try {
-      res = await this.bridge.rpc("cdp", { tabId: Number(sessionId), method, params: params ?? {} });
+      res = await this.rpc("cdp", { tabId: Number(sessionId), method, params: params ?? {} });
     } catch (e) {
       if (e instanceof AxError && e.code === Codes.TIMEOUT) {
         // Trunk-Chromium stall fallback (verified on r1721585 headless): a
@@ -112,7 +139,7 @@ class ExtConn {
    *  the Page.navigate result shape the controller expects. */
   async navigateViaEvaluate(url, sessionId) {
     const expr = `(function(){ location.href = ${JSON.stringify(url)}; return location.href; })()`;
-    const res = await this.bridge.rpc("cdp", {
+    const res = await this.rpc("cdp", {
       tabId: Number(sessionId),
       method: "Runtime.evaluate",
       params: { expression: expr, returnByValue: true },
@@ -136,11 +163,12 @@ class ExtConn {
   }
 }
 
-/** BrowserHandle-compatible surface backed by the user's real Chrome. */
+/** BrowserHandle-compatible surface backed by one of the user's real browser
+ *  profiles: every request goes to that connection and no other. */
 export class ExtensionBrowser {
-  constructor(bridge) {
-    this.bridge = bridge;
-    this.conn = new ExtConn(bridge);
+  constructor(bridge, connId) {
+    this.connId = connId;
+    this.conn = new ExtConn(bridge, connId);
     this.tabs = new Set();
     this.launched = false; // we never launched it — it's the user's browser
     this.proc = null;
@@ -148,12 +176,20 @@ export class ExtensionBrowser {
     this.createdTargets = new Set();
   }
 
+  get bridge() {
+    return this.conn.bridge;
+  }
+
   async waitOnline(timeoutMs = 20_000) {
     await this.bridge.waitExt(timeoutMs);
   }
 
-  async createTab(url = "about:blank") {
-    const res = await this.bridge.rpc("open_tab", { url });
+  rpc(method, params, timeoutMs) {
+    return this.conn.rpc(method, params, timeoutMs);
+  }
+
+  async createTab(url = "about:blank", { background = false } = {}) {
+    const res = await this.rpc("open_tab", { url, background });
     if (!res.ok) {
       throw new AxError(Codes.ATTACH_FAILED, `open_tab failed: ${res.error}`,
         { hint: "Is Chrome running with the axuse bridge extension loaded? (axuse bridge install; load bridge/extension unpacked)", retry: "retry" });
@@ -165,7 +201,7 @@ export class ExtensionBrowser {
       }
     } catch (e) {
       // Never leak a tab the caller will not get an id for.
-      try { await this.bridge.rpc("close_tab", { tabId: Number(tabId) }); } catch {}
+      try { await this.rpc("close_tab", { tabId: Number(tabId) }); } catch {}
       throw e;
     }
     // NOTE: no Target.setAutoAttach — chrome.debugger has no Target domain,
@@ -180,7 +216,7 @@ export class ExtensionBrowser {
    *  wire handlers on rAF never initialise there. Extensions older than
    *  1.1 lack activate_tab: fall back to CDP Page.bringToFront. */
   async bringToFront(sessionId, { focusWindow = false } = {}) {
-    const res = await this.bridge.rpc("activate_tab", { tabId: Number(sessionId), focusWindow });
+    const res = await this.rpc("activate_tab", { tabId: Number(sessionId), focusWindow });
     if (res.ok) return res.result ?? {};
     if (/unknown method/i.test(String(res.error))) {
       await this.conn.send("Page.bringToFront", {}, sessionId);
@@ -192,7 +228,7 @@ export class ExtensionBrowser {
   async closeTabTarget(targetId) {
     const id = String(targetId);
     this.createdTargets.delete(id);
-    try { await this.bridge.rpc("close_tab", { tabId: Number(id) }); } catch {}
+    try { await this.rpc("close_tab", { tabId: Number(id) }); } catch {}
   }
 
   async dispose() {
@@ -201,17 +237,38 @@ export class ExtensionBrowser {
     // does not exit before the close requests reach the extension.
     const targets = [...this.createdTargets];
     this.createdTargets.clear();
-    await Promise.all(targets.map((t) => this.bridge.rpc("close_tab", { tabId: Number(t) }, 4000).catch(() => {})));
+    await Promise.all(targets.map((t) => this.rpc("close_tab", { tabId: Number(t) }, 4000).catch(() => {})));
     this.conn.close();
   }
 }
 
-/** Build (and wait for) the extension-backed browser handle. */
-export async function createExtensionHandle() {
+/** The connection serving `profile` (a name or id; omitted = the default).
+ *  A hub that has just started hears from the browsers one by one, so wait
+ *  for the wanted one; fail rather than settle for another. */
+export async function resolveConnection(profile, { timeoutMs = 8000 } = {}) {
   const bridge = await getBridge();
-  const b = new ExtensionBrowser(bridge);
-  await b.waitOnline(20_000);
-  return b;
+  await bridge.waitExt(20_000);
+  if (bridge.multi === false) {
+    // An older axuse process owns the hub and cannot route by profile.
+    if (!profile) return { bridge, id: undefined };
+    throw new AxError(Codes.ATTACH_FAILED,
+      "Another axuse process running an older version owns the bridge, so profiles cannot be selected.",
+      { hint: "Quit the other agent apps using axuse (or restart them after updating), then retry.", retry: "retry" });
+  }
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const online = bridge.connections();
+    const identified = online.filter((id) => !id.startsWith("pending-"));
+    try {
+      // Bind only to a stable id: a provisional one is renamed when the
+      // extension's hello lands. Only a peer that never says hello keeps it.
+      const pool = identified.length || Date.now() < deadline ? identified : online;
+      return { bridge, id: chooseProfile(profile, pool) };
+    } catch (e) {
+      if (e.retry !== "retry" || Date.now() >= deadline) throw e;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
 }
 
 const PROBE_BROWSERS = ["chrome", "chrome-beta", "chrome-canary", "edge", "edge-beta", "chromium"];

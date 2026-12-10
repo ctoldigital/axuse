@@ -34,11 +34,27 @@ export const Contract = Object.freeze({
       lang: { t: "string", desc: 'Per-instance persona language (e.g. "en-GB") — navigator.languages + Accept-Language + Intl; overrides AXUSE_LANG for this browser.' },
       cdp_url: { t: "string", desc: 'Attach instead of launching, e.g. "http://127.0.0.1:9222".' },
       backend: { t: "enum", values: ["cdp", "extension"], desc: "Omit for auto (extension when connected, else cdp; AXUSE_BACKEND pins it). cdp = separate, not-signed-in browser." },
+      background: { t: "boolean", desc: "Default true: work without taking the user's focus or switching their tab. false only when the user asks to watch." },
+      profile: { t: "string", desc: "Which of the user's browser profiles to act in, by name (see ax_profiles). Omit for the default." },
       executable_path: { t: "string", desc: "Browser binary (default: auto-detect)." },
       profile_dir: { t: "string", desc: "Persistent user-data-dir to reuse an aged profile (e.g. a session-vault profile). A persistent profile is never deleted on close." },
       settle_ms: { t: "number", desc: "Settle ms before observing (default 300)." },
     },
     observed: "full",
+  },
+
+  profiles: {
+    group: "browser",
+    title: "Manage browser profiles",
+    desc: 'The user\'s own browser profiles (Chrome, Edge, several of each) connected at the same time. op list (default): names, which are connected, the default, and installed browsers. add: connect another browser or profile. rename, default, forget: manage them.',
+    params: {
+      op: { t: "enum", values: ["list", "add", "rename", "default", "forget"], desc: "Default list." },
+      profile: { t: "string", desc: "Profile name (rename, default, forget)." },
+      name: { t: "string", desc: "New name (rename), or the name for the profile being added (add)." },
+      browser: { t: "enum", values: ["chrome", "chrome-beta", "edge", "edge-beta", "chromium"], desc: "add: which browser." },
+      directory: { t: "string", desc: 'add: the browser profile directory from installed_browsers, e.g. "Default" or "Profile 1".' },
+    },
+    observed: "none",
   },
 
   open_many: {
@@ -50,6 +66,8 @@ export const Contract = Object.freeze({
       headless: { t: "boolean", desc: "No window (cdp backend; display-less Linux servers auto-boot a virtual display instead)." },
       cdp_url: { t: "string", desc: 'Attach instead of launching, e.g. "http://127.0.0.1:9222".' },
       backend: { t: "enum", values: ["cdp", "extension"], desc: "Omit for auto (extension when connected, else cdp; AXUSE_BACKEND pins it). cdp = separate, not-signed-in browser." },
+      background: { t: "boolean", desc: "Default true: work without taking the user's focus or switching their tab. false only when the user asks to watch." },
+      profile: { t: "string", desc: "Which of the user's browser profiles to act in, by name (see ax_profiles). Omit for the default." },
       executable_path: { t: "string", desc: "Browser binary (default: auto-detect)." },
       proxy: { t: "string", desc: 'Route this batch through a proxy: "http://host:port", "socks5://user:pass@host:port" — one coherent persona for the whole list (credentials answered over CDP; WebRTC leak fix applied).' },
       proxy_bypass: { t: "string", desc: 'Chrome proxy bypass list (advanced), e.g. "<-loopback>" to include localhost.' },

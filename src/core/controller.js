@@ -9,7 +9,10 @@
  * cursors, snapshots for diffing) lives in this process.
  */
 
-import { BrowserHandle, parseProxySpec } from "./cdp.js";
+import { spawn } from "node:child_process";
+import { isBackground } from "./window-mode.js";
+import { discoverBrowsers, forgetProfile, listProfiles, nameOf, renameProfile, setDefaultProfile, setPendingName } from "../bridge/profiles.js";
+import { BrowserHandle, locateBrowser, parseProxySpec } from "./cdp.js";
 import { Contract, validate } from "./commands.js";
 import { AxError, Codes } from "./errors.js";
 import { serializeExpression } from "./serialize.js";
@@ -131,9 +134,40 @@ export class Controller {
    * its window is occluded or minimised, force one frame with a 1x1
    * capture (the verified workaround), then let one frame run.
    */
+  /** A page in an inactive tab stops drawing and its scripts stall. Focus
+   *  emulation makes it behave as visible without showing it to the user. */
+  async keepRendering(tab) {
+    try { await tab.browser.handle.conn.send("Emulation.setFocusEmulationEnabled", { enabled: true }, tab.sessionId); } catch {}
+  }
+
+  /** The user asked to watch: put the tab, and its window, in front. */
+  async showTab(tab) {
+    const handle = tab.browser.handle;
+    if (handle.connId !== undefined) {
+      await handle.bringToFront(tab.sessionId, { focusWindow: true });
+      return;
+    }
+    if (handle.launched) {
+      // A window axuse launched in the background sits off-screen, or on
+      // macOS is minimized.
+      const { windowId } = await handle.conn.send("Browser.getWindowForTarget", { targetId: tab.targetId });
+      const { bounds } = await handle.conn.send("Browser.getWindowBounds", { windowId });
+      if (bounds.windowState === "minimized") await handle.conn.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+      else if (bounds.left <= -10000) await handle.conn.send("Browser.setWindowBounds", { windowId, bounds: { left: 80, top: 80 } });
+    }
+    await handle.bringToFront?.(tab.sessionId);
+  }
+
   async ensureVisible(tab) {
     const handle = tab.browser.handle;
-    if (typeof handle.bringToFront !== "function" || handle.launched || tab.dialog || tab.closed) return null;
+    if (tab.dialog || tab.closed) return null;
+    // A background tab is never brought forward; a re-attached debugger only
+    // needs the emulation switched on again.
+    if (tab.background) {
+      if ((await this.evalInTab(tab, "document.visibilityState").catch(() => null)) === "hidden") await this.keepRendering(tab);
+      return null;
+    }
+    if (typeof handle.bringToFront !== "function" || handle.launched) return null;
     if (/^(0|false|off|no)$/i.test(String(process.env.AXUSE_VISIBLE_GUARD ?? "").trim())) return null;
     const visibility = () => this.evalInTab(tab, "document.visibilityState").catch(() => null);
     if ((await visibility()) !== "hidden") return null;
@@ -168,14 +202,23 @@ export class Controller {
    * (headless, profile_dir, proxy, executable_path) and cdp_url mean cdp.
    */
   async resolveBackend(a, headless) {
+    if (a.profile) {
+      // A named profile is a promise about which account acts: never trade it
+      // for a launched browser.
+      if (a.backend === "cdp" || a.cdp_url || headless || a.executable_path || a.profile_dir || a.proxy) {
+        throw new AxError(Codes.COMMAND_REJECTED,
+          "profile selects one of the user's own browsers; it cannot be combined with backend cdp, cdp_url, headless, executable_path, profile_dir or proxy.",
+          { retry: "never" });
+      }
+      return { backend: "extension", reason: "profile" };
+    }
     if (a.backend) return { backend: a.backend, reason: "requested" };
     if (a.cdp_url) return { backend: "cdp", reason: "cdp_url" };
     const pref = String(process.env.AXUSE_BACKEND ?? "auto").trim().toLowerCase();
     if (pref === "cdp" || pref === "extension") return { backend: pref, reason: "AXUSE_BACKEND" };
     if (headless || a.executable_path || a.profile_dir || a.proxy) return { backend: "cdp", reason: "launch option" };
-    const extId = this.browserIndex.get("extension");
-    const ext = extId ? this.browsers.get(extId) : null;
-    if (ext && !ext.handle.conn.closed && ext.handle.bridge?.extOnline?.() !== false) {
+    const ext = [...this.browsers.values()].find((b) => String(b.key).startsWith("extension") && !b.handle.conn.closed);
+    if (ext && ext.handle.bridge?.extOnline?.() !== false) {
       return { backend: "extension", reason: "axuse extension connected" };
     }
     const { extensionOnline } = await import("../bridge/backend.js");
@@ -515,6 +558,85 @@ export class Controller {
     if (this.ambientTimer !== null) { clearTimeout(this.ambientTimer); this.ambientTimer = null; }
   }
 
+  /** Browser profiles: status, naming, the default, and adding one. */
+  async $profiles(a) {
+    const op = a.op ?? "list";
+    const online = async () => {
+      const { extensionOnline } = await import("../bridge/backend.js");
+      if (!(await extensionOnline())) return [];
+      const { getBridge } = await import("../bridge/hub.js");
+      return (await getBridge()).connections?.() ?? [];
+    };
+    const need = (key) => {
+      if (!a[key]) throw new AxError(Codes.COMMAND_REJECTED, `ax_profiles op:"${op}" needs ${key}.`, { retry: "never" });
+      return a[key];
+    };
+    if (op === "rename") return { renamed: renameProfile(need("profile"), need("name")) };
+    if (op === "default") return { default: setDefaultProfile(need("profile")) };
+    if (op === "forget") return { forgotten: forgetProfile(need("profile")) };
+    if (op === "add") return this.addProfile(a);
+    const ids = await online();
+    return {
+      profiles: listProfiles(ids),
+      installed_browsers: discoverBrowsers(),
+      ...(ids.length ? {} : { hint: 'No profile is connected. Open a browser that has the axuse extension, or add one with ax_profiles {op:"add"}.' }),
+    };
+  }
+
+  async addProfile(a) {
+    const installed = discoverBrowsers();
+    if (!a.browser) {
+      return { installed_browsers: installed, next: 'Ask the user which browser and profile, then call ax_profiles {op:"add", browser, directory, name}.' };
+    }
+    const match = installed.find((b) => b.browser === a.browser);
+    if (a.directory && !match?.profiles.some((p) => p.directory === a.directory)) {
+      throw new AxError(Codes.COMMAND_REJECTED, `${a.browser} has no profile directory "${a.directory}".`,
+        { hint: "Call ax_profiles to see the directories.", retry: "never" });
+    }
+    const { getBridge } = await import("../bridge/hub.js");
+    await getBridge(); // the extension needs a hub to dial
+    const registered = await this.registerNativeHost(a.browser);
+    // An extension cannot read its profile's name, so take it from the browser.
+    const shown = match?.profiles.find((p) => p.directory === a.directory)?.name;
+    const label = a.name ?? (shown ? `${a.browser.startsWith("edge") ? "Edge" : a.browser.startsWith("chrome") ? "Chrome" : "Chromium"} - ${shown}` : null);
+    if (label) setPendingName(label);
+    const page = a.browser.startsWith("edge") ? "edge://extensions" : "chrome://extensions";
+    let opened = true;
+    try { await this.openExtensionsPage(a.browser, a.directory, page); } catch { opened = false; }
+    return {
+      registered: a.browser,
+      ...(label ? { name: label } : {}),
+      extension_folder: registered.extensionDir,
+      tell_the_user: [
+        // A running browser on macOS opens the window but drops a chrome:// address.
+        opened ? process.platform === "darwin"
+          ? `In the browser window that opened, check it is the intended profile, then type ${page} in the address bar.`
+          : `In the browser window that opened, check it is the intended profile and that ${page} is showing (type the address if not).`
+          : `Open ${a.browser} in the intended profile and go to ${page}.`,
+        "Turn on Developer mode.",
+        `Click "Load unpacked" and select: ${registered.extensionDir}`,
+        "If axuse bridge is already listed there, click its reload button instead.",
+      ],
+      next: 'Then call ax_profiles to confirm it shows as connected. No restart is needed.',
+    };
+  }
+
+  async registerNativeHost(browser) {
+    const { installBridge } = await import("../bridge/install.js");
+    return installBridge({ browser });
+  }
+
+  async openExtensionsPage(browser, directory, page) {
+    const executable = locateBrowser({ browser, exact: true });
+    if (!executable) throw new Error(`${browser} not found`);
+    const args = [...(directory ? [`--profile-directory=${directory}`] : []), page];
+    await new Promise((resolve, reject) => {
+      const child = spawn(executable, args, { detached: true, stdio: "ignore" });
+      child.once("error", reject);
+      child.once("spawn", () => { child.unref(); resolve(); });
+    });
+  }
+
   async $open(a) {
     const url = String(a.url);
     if (!URL_SCHEMES.test(url)) {
@@ -522,12 +644,16 @@ export class Controller {
     }
     const headless = a.headless ?? /^(1|true)$/i.test(process.env.AXUSE_HEADLESS ?? "");
     const { backend, reason } = await this.resolveBackend(a, headless);
-    const browser = await this.ensureBrowser({ headless, cdpUrl: a.cdp_url, executablePath: a.executable_path, backend, profileDir: a.profile_dir, proxy: a.proxy, proxyBypass: a.proxy_bypass, timezone: a.timezone, lang: a.lang });
-    const { targetId, sessionId } = await browser.handle.createTab("about:blank");
+    const background = isBackground(a.background);
+    const browser = await this.ensureBrowser({ background, profile: a.profile, headless, cdpUrl: a.cdp_url, executablePath: a.executable_path, backend, profileDir: a.profile_dir, proxy: a.proxy, proxyBypass: a.proxy_bypass, timezone: a.timezone, lang: a.lang });
+    const { targetId, sessionId } = await browser.handle.createTab("about:blank", { background });
     let tab;
     try {
       tab = this.registerTab(browser, targetId, sessionId, "about:blank");
+      tab.background = background;
       await this.applyPersonaTimezone(tab);
+      if (background) await this.keepRendering(tab);
+      else await this.showTab(tab).catch(() => null);
       await this.ensureVisible(tab).catch(() => null);
       await this.navigateInTab(tab, url, a.settle_ms ?? 300);
     } catch (e) {
@@ -538,7 +664,7 @@ export class Controller {
       if (tab) this.deregisterTab(tab);
       try { await browser.handle.closeTabTarget(targetId); } catch {}
       const keep = [...this.tabs.values()].map((t) => t.targetId);
-      await browser.handle.sweepStrayPages(keep).catch(() => {});
+      await browser.handle.sweepStrayPages?.(keep)?.catch?.(() => {});
       if (e instanceof AxError) {
         throw new AxError(e.code, `${e.message} The tab axuse created for it was closed.`,
           { ...e, facts: { ...(e.facts ?? {}), tab_closed: true } });
@@ -560,7 +686,8 @@ export class Controller {
     // the anti-bot-safe lane on display-less hosts (never --headless).
     const vd = virtualDisplayStatus();
     return {
-      browser_id: browser.browserId, tab_id: tabId, backend, ...(a.backend ? {} : { backend_reason: reason }),
+      browser_id: browser.browserId, tab_id: tabId, backend, background, ...(a.backend ? {} : { backend_reason: reason }),
+      ...(browser.handle.connId ? { profile: nameOf(browser.handle.connId) } : {}),
       observation, dialog: tab.dialog ?? null,
       ...(vd.active ? { display: { id: vd.display, virtual: true, width: vd.width, height: vd.height } } : {}),
     };
@@ -588,6 +715,8 @@ export class Controller {
           headless: a.headless,
           cdp_url: a.cdp_url,
           backend: a.backend,
+          profile: a.profile,
+          background: a.background,
           executable_path: a.executable_path,
           proxy: a.proxy,
           proxy_bypass: a.proxy_bypass,
@@ -712,6 +841,12 @@ export class Controller {
         const p = rec.handle.attachTab(ti.targetId).then(async ({ sessionId }) => {
           const tab = this.registerTab(rec, ti.targetId, sessionId, ti.url || "about:blank", opener.tabId);
           await this.applyPersonaTimezone(tab);
+          tab.background = opener.background;
+          if (tab.background) await this.keepRendering(tab);
+          // macOS: a tab or popup the page opened brings its window up.
+          if (tab.background && rec.handle.launched && !rec.handle.headless && process.platform === "darwin") {
+            await rec.handle.minimizeWindow(ti.targetId).catch(() => {});
+          }
           this.recordEvent(opener, "tab.opened", { tab_id: tab.tabId, url: ti.url });
           rec.adopted.push(tab.tabId);
           return tab;
@@ -777,11 +912,13 @@ export class Controller {
     };
   }
 
-  async ensureBrowser({ headless, cdpUrl, executablePath, backend, profileDir, proxy, proxyBypass, timezone, lang }) {
+  async ensureBrowser({ background, profile, headless, cdpUrl, executablePath, backend, profileDir, proxy, proxyBypass, timezone, lang }) {
     // Extension backend: the user's real Chrome through the axuse bridge
     // (Codex pattern: one browser, the user's own, tabs visible to them).
     if (backend === "extension") {
-      const key = "extension";
+      const { ExtensionBrowser, resolveConnection } = await import("../bridge/backend.js");
+      const { bridge, id } = await resolveConnection(profile);
+      const key = `extension:${id ?? ""}`;
       const existing = this.browserIndex.get(key);
       if (existing) {
         const b = this.browsers.get(existing);
@@ -789,8 +926,7 @@ export class Controller {
         this.browsers.delete(existing);
         this.browserIndex.delete(key);
       }
-      const { createExtensionHandle } = await import("../bridge/backend.js");
-      const handle = await createExtensionHandle();
+      const handle = new ExtensionBrowser(bridge, id);
       const browserId = `b${++this.browserSeq}`;
       const rec = { browserId, handle, tabs: new Set(), key };
       this.browsers.set(browserId, rec);
@@ -826,7 +962,7 @@ export class Controller {
     }
     const handle = cdpUrl
       ? await BrowserHandle.attach(cdpUrl)
-      : await BrowserHandle.launch({ headless, executablePath, userDataDir: profileDir, proxy, proxyBypass, timezone, lang });
+      : await BrowserHandle.launch({ background, headless, executablePath, userDataDir: profileDir, proxy, proxyBypass, timezone, lang });
     const browserId = `b${++this.browserSeq}`;
     const rec = { browserId, handle, tabs: new Set(), key };
     // Egress + persona facts for solver results (parseProxySpec strips
@@ -1181,6 +1317,7 @@ export class Controller {
       out.push({
         tab_id: tabId,
         browser_id: tab.browserId,
+        ...(tab.browser?.handle?.connId ? { profile: nameOf(tab.browser.handle.connId) } : {}),
         url: tab.url,
         title: tab.lastSnapshot?.title ?? tab.title,
         state_id: tab.stateId,

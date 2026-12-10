@@ -108,7 +108,7 @@ function numberArg(name) {
 }
 
 function positionalArgs() {
-  const valueFlags = new Set(["--browser", "--harness", "--backend", "--output", "--settle-ms", "--excerpt-chars", "--timeout-ms"]);
+  const valueFlags = new Set(["--profile", "--browser", "--harness", "--backend", "--output", "--settle-ms", "--excerpt-chars", "--timeout-ms"]);
   const out = [];
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i];
@@ -206,7 +206,8 @@ async function openUrlsCmd() {
   const urls = extractUrls(readUrlSource(source));
   if (!urls.length) throw new Error(`No http(s) URLs found in ${source}`);
   if (urls.length > 100) throw new Error(`At most 100 URLs can be opened per batch (found ${urls.length})`);
-  const backend = arg("--backend") ?? "cdp";
+  const profile = arg("--profile");
+  const backend = arg("--backend") ?? (profile ? "extension" : "cdp");
   if (!["cdp", "extension"].includes(backend)) throw new Error("--backend must be cdp or extension");
   const output = arg("--output") ?? "axuse-url-report.md";
   const controller = new Controller();
@@ -215,6 +216,7 @@ async function openUrlsCmd() {
     batch = await controller.execute("open_many", {
       urls,
       backend,
+      profile,
       headless: hasFlag("--headless") ? true : undefined,
       settle_ms: numberArg("--settle-ms"),
       excerpt_chars: numberArg("--excerpt-chars"),
@@ -291,9 +293,14 @@ async function verifyBridge() {
   try {
     bridge = await getBridge();
     await bridge.waitExt(numberArg("--timeout-ms") ?? 5000);
-    const tabs = await bridge.rpc("list_tabs", {});
-    if (!tabs.ok) throw new Error(String(tabs.error ?? "the extension rejected list_tabs"));
-    console.log(`✓ axuse bridge connected (${tabs.result?.tabs?.length ?? 0} browser tabs visible).`);
+    const { nameOf } = await import("./bridge/profiles.js");
+    await new Promise((r) => setTimeout(r, 1500)); // let every browser dial in
+    const ids = bridge.connections();
+    for (const id of ids.length ? ids : [undefined]) {
+      const tabs = await bridge.rpc("list_tabs", {}, undefined, id);
+      if (!tabs.ok) throw new Error(String(tabs.error ?? "the extension rejected list_tabs"));
+      console.log(`✓ axuse bridge connected${id ? ` — ${nameOf(id)}` : ""} (${tabs.result?.tabs?.length ?? 0} browser tabs visible).`);
+    }
   } catch (e) {
     console.error("✗ axuse bridge is not connected.");
     console.error(`  ${e.message}`);
@@ -600,6 +607,8 @@ async function bridgeCmd(sub) {
       try { process.kill(info.pid, 0); alive = true; } catch {}
       console.log(`hub: ${alive ? `running (pid ${info.pid})` : `stale info (pid ${info.pid})`} → 127.0.0.1:${info.port}`);
     }
+    const { listProfiles } = await import("./bridge/profiles.js");
+    for (const p of listProfiles()) console.log(`profile: ${p.name} (${p.browser})${p.default ? " — default" : ""}`);
     return;
   }
   if (sub === "verify") {

@@ -16,24 +16,14 @@
 import net from "node:net";
 import { randomBytes, createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { AxError, Codes } from "../core/errors.js";
+import { bridgeDir, browserFromUserAgent, chooseProfile, isStableId, renameProfile, touchProfile } from "./profiles.js";
+
+export { bridgeDir };
 
 const PING_MS = 20_000; // keeps the MV3 service worker alive
 const RPC_TIMEOUT_MS = 30_000;
-
-export function bridgeDir() {
-  const override = process.env.AXUSE_BRIDGE_DIR?.trim();
-  if (override) return resolve(override);
-  if (process.platform === "win32") {
-    return join(process.env.LOCALAPPDATA ?? homedir(), "axuse");
-  }
-  if (process.platform === "darwin") {
-    return join(homedir(), "Library", "Application Support", "axuse");
-  }
-  return join(process.env.XDG_RUNTIME_DIR ?? join(homedir(), ".cache"), "axuse");
-}
 
 /** The bridge info file carries the hub auth token: the owner-only mode is
  *  enforced on POSIX (mkdir 0700 for the dir, chmod 0600 for the file), and
@@ -82,7 +72,8 @@ export class BridgeHub {
     this.server = null;
     this.port = null;
     this.token = null;
-    this.extConn = null;
+    this.exts = new Map(); // connection id → extension connection
+    this.extSeq = 0;
     this.clients = new Set();
     this.reqSeq = 0;
     this.pending = new Map(); // id → {resolve(msg), timer}
@@ -104,7 +95,7 @@ export class BridgeHub {
     writeFileSync(infoPath(), JSON.stringify({ port: this.port, token: this.token, pid: process.pid, ts: Date.now() }, null, 2));
     secureBridgePaths(bridgeDir(), infoPath());
     this.pingTimer = setInterval(() => {
-      if (this.extConn) this.writeTo(this.extConn.sock, { t: "ping" });
+      for (const c of this.exts.values()) this.writeTo(c.sock, { t: "ping" });
     }, PING_MS);
     if (this.pingTimer.unref) this.pingTimer.unref();
     return this;
@@ -116,9 +107,16 @@ export class BridgeHub {
     this.pending.clear();
     for (const c of this.clients) { try { c.sock.destroy(); } catch {} }
     this.clients.clear();
-    if (this.extConn) { try { this.extConn.sock.destroy(); } catch {} this.extConn = null; }
+    for (const c of this.exts.values()) { try { c.sock.destroy(); } catch {} }
+    this.exts.clear();
     try { this.server.close(); } catch {}
-    try { writeFileSync(infoPath(), ""); } catch {}
+    // Clear the info file only while it still names this hub: another hub may
+    // have taken over since, and wiping its port and token would strand every
+    // client and the extension until someone restarts it.
+    try {
+      const info = readInfo();
+      if (info && info.pid === process.pid && info.port === this.port) writeFileSync(infoPath(), "");
+    } catch {}
   }
 
   writeTo(sock, obj) {
@@ -146,26 +144,17 @@ export class BridgeHub {
             authed = true;
             conn.role = msg.role;
             if (msg.role === "extension-host") {
-              if (this.extConn && this.extConn.sock !== sock) {
-                // Superseded connection: fail in-flight requests immediately
-                // instead of letting them hang to a timeout.
-                for (const [, p] of this.pending) {
-                  clearTimeout(p.timer);
-                  p.reject(new AxError(Codes.ATTACH_FAILED,
-                    "Extension connection was replaced mid-request (SW restart). Retry the command.",
-                    { retry: "retry" }));
-                }
-                this.pending.clear();
-                try { this.extConn.sock.destroy(); } catch {}
-              }
-              this.extConn = conn;
+              // Routable at once under a provisional id; the extension's own
+              // hello (which follows) gives it its stable one.
+              conn.extId = `pending-${++this.extSeq}`;
+              this.exts.set(conn.extId, conn);
               this.writeTo(sock, { t: "hello-ack", ok: true });
               this.broadcastStatus();
               for (const h of this.eventHandlers) { try { h({ kind: "ext-online" }); } catch {} }
             } else {
-              conn.openedTabs = new Set();
+              conn.openedTabs = new Map(); // "<connection>/<tab>" → {connId, tabId}
               this.clients.add(conn);
-              this.writeTo(sock, { t: "hello-ack", ok: true, ext: !!this.extConn });
+              this.writeTo(sock, { t: "hello-ack", ok: true, multi: true, ext: this.exts.size > 0, conns: this.connections() });
             }
           } else {
             this.writeTo(sock, { t: "hello-ack", ok: false, error: "bad token or role" });
@@ -174,7 +163,7 @@ export class BridgeHub {
           }
           continue;
         }
-        if (conn.role === "extension-host") this.onFromExt(msg);
+        if (conn.role === "extension-host") this.onFromExt(conn, msg);
         else this.onFromClient(conn, msg);
       }
     });
@@ -183,36 +172,69 @@ export class BridgeHub {
         this.clients.delete(conn);
         // A client process that went away (MCP server killed, agent run
         // ended) leaves tabs nobody holds an id for: close them.
-        for (const tabId of conn.openedTabs ?? []) {
-          void this.rpc("close_tab", { tabId }, 5000).catch(() => {});
+        for (const { connId, tabId } of conn.openedTabs?.values() ?? []) {
+          void this.rpc("close_tab", { tabId }, 5000, connId).catch(() => {});
         }
       }
-      if (this.extConn === conn) {
-        this.extConn = null;
-        this.broadcastStatus();
-        for (const h of this.eventHandlers) { try { h({ kind: "ext-offline" }); } catch {} }
-        for (const [, p] of this.pending) {
-          clearTimeout(p.timer);
-          p.reject(offlineError());
-        }
-        this.pending.clear();
-      }
+      if (conn.role === "extension-host" && this.exts.get(conn.extId) === conn) this.drop(conn, offlineError());
     });
     sock.on("error", () => {});
   }
 
-  broadcastStatus() {
-    for (const c of this.clients) c.write({ t: "status", ext: !!this.extConn });
+  /** Forget one extension connection and fail only its in-flight requests. */
+  drop(conn, error) {
+    this.exts.delete(conn.extId);
+    for (const [id, p] of this.pending) {
+      if (p.conn !== conn) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      p.reject(error);
+    }
+    this.broadcastStatus();
+    for (const h of this.eventHandlers) { try { h({ kind: "ext-offline" }); } catch {} }
   }
 
-  onFromExt(msg) {
+  /** Ids of the connected browser profiles. */
+  connections() {
+    return [...this.exts.keys()];
+  }
+
+  broadcastStatus() {
+    for (const c of this.clients) c.write({ t: "status", ext: this.exts.size > 0, conns: this.connections() });
+  }
+
+  identify(conn, hello) {
+    const id = typeof hello.id === "string" && isStableId(hello.id)
+      ? hello.id
+      : `legacy-${browserFromUserAgent(hello.ua).toLowerCase()}`;
+    const previous = this.exts.get(id);
+    if (previous && previous !== conn) {
+      // Superseded connection (service worker restart): fail its in-flight
+      // requests immediately instead of letting them hang to a timeout.
+      this.drop(previous, new AxError(Codes.ATTACH_FAILED,
+        "Extension connection was replaced mid-request (SW restart). Retry the command.",
+        { retry: "retry" }));
+      try { previous.sock.destroy(); } catch {}
+    }
+    this.exts.delete(conn.extId);
+    conn.extId = id;
+    this.exts.set(id, conn);
+    this.welcome(conn, touchProfile(id, { ua: hello.ua }));
+    this.broadcastStatus();
+  }
+
+  welcome(conn, profile, error) {
+    this.writeTo(conn.sock, { t: "welcome", name: profile?.name ?? null, default: !!profile?.default, ...(error ? { error } : {}) });
+  }
+
+  onFromExt(conn, msg) {
     if (!msg || typeof msg !== "object") return;
     if (process.env.AXUSE_BRIDGE_DEBUG) {
       process.stderr.write(`[axuse:hub] ext→ ${JSON.stringify(msg).slice(0, 300)}\n`);
     }
     if (msg.t === "res") {
       const p = this.pending.get(msg.id);
-      if (p) {
+      if (p && p.conn === conn) {
         this.pending.delete(msg.id);
         clearTimeout(p.timer);
         p.resolve({ ok: !!msg.ok, result: msg.result, error: msg.error });
@@ -220,11 +242,19 @@ export class BridgeHub {
         process.stderr.write(`[axuse:hub] res for unknown id ${msg.id} (stale?)\n`);
       }
     } else if (msg.t === "evt") {
-      const event = { sessionId: String(msg.tabId), method: msg.method, params: msg.params ?? {} };
+      // Tab ids are only unique inside one browser: every event says whose it is.
+      const event = { sessionId: String(msg.tabId), method: msg.method, params: msg.params ?? {}, conn: conn.extId };
       for (const h of this.eventHandlers) { try { h(event); } catch {} }
-      for (const c of this.clients) c.write({ t: "evt", ...msg });
+      for (const c of this.clients) c.write({ ...msg, t: "evt", conn: conn.extId });
     } else if (msg.t === "ext-hello") {
-      for (const c of this.clients) c.write({ t: "ext-hello", ...msg });
+      this.identify(conn, msg);
+    } else if (msg.t === "rename") {
+      try {
+        renameProfile(conn.extId, msg.name, this.connections());
+        this.welcome(conn, touchProfile(conn.extId));
+      } catch (e) {
+        this.welcome(conn, touchProfile(conn.extId), e.message);
+      }
     }
     // "pong" ignored (keepalive reply)
   }
@@ -232,18 +262,35 @@ export class BridgeHub {
   async onFromClient(conn, msg) {
     if (!msg || msg.t !== "req") return;
     try {
-      const res = await this.rpc(msg.method, msg.params);
-      if (res.ok && msg.method === "open_tab" && res.result?.tabId != null) conn.openedTabs?.add(res.result.tabId);
-      if (msg.method === "close_tab") conn.openedTabs?.delete(msg.params?.tabId);
+      const connId = this.target(msg.conn).extId;
+      const res = await this.rpc(msg.method, msg.params, undefined, connId);
+      if (res.ok && msg.method === "open_tab" && res.result?.tabId != null) {
+        conn.openedTabs?.set(`${connId}/${res.result.tabId}`, { connId, tabId: res.result.tabId });
+      }
+      if (msg.method === "close_tab") conn.openedTabs?.delete(`${connId}/${msg.params?.tabId}`);
       conn.write({ t: "res", id: msg.id, ok: res.ok, result: res.result, error: res.error });
     } catch (e) {
       conn.write({ t: "res", id: msg.id, ok: false, error: e instanceof AxError ? e.toJSON() : { code: Codes.INTERNAL, message: String(e.message ?? e) } });
     }
   }
 
+  /** The connection a request goes to. Without an id: the only one, else the
+   *  default profile — never an arbitrary pick between several. */
+  target(connId) {
+    if (connId) {
+      const conn = this.exts.get(connId);
+      if (!conn) throw offlineError();
+      return conn;
+    }
+    if (!this.exts.size) throw offlineError();
+    if (this.exts.size === 1) return this.exts.values().next().value;
+    return this.exts.get(chooseProfile(null, this.connections()));
+  }
+
   /** In-process request to the extension (client requests route through it). */
-  rpc(method, params, timeoutMs = RPC_TIMEOUT_MS) {
-    if (!this.extConn) return Promise.reject(offlineError());
+  rpc(method, params, timeoutMs = RPC_TIMEOUT_MS, connId) {
+    let conn;
+    try { conn = this.target(connId); } catch (e) { return Promise.reject(e); }
     const id = "h" + ++this.reqSeq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -254,8 +301,9 @@ export class BridgeHub {
         resolve: (res) => resolve(res),
         reject,
         timer,
+        conn,
       });
-      this.writeTo(this.extConn.sock, { t: "req", id, method, params });
+      this.writeTo(conn.sock, { t: "req", id, method, params });
     });
   }
 
@@ -264,13 +312,13 @@ export class BridgeHub {
     return () => this.eventHandlers.delete(handler);
   }
 
-  extOnline() {
-    return !!this.extConn;
+  extOnline(connId) {
+    return connId ? this.exts.has(connId) : this.exts.size > 0;
   }
 
-  async waitExt(timeoutMs = 20_000) {
+  async waitExt(timeoutMs = 20_000, connId) {
     const t0 = Date.now();
-    while (!this.extConn) {
+    while (!this.extOnline(connId)) {
       if (Date.now() - t0 > timeoutMs) throw offlineError();
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -286,6 +334,8 @@ export class BridgeClient {
     this.pending = new Map();
     this.eventHandlers = new Set();
     this.online = false;
+    this.conns = [];
+    this.multi = false;
   }
 
   async connect(info, timeoutMs = 5000) {
@@ -294,6 +344,17 @@ export class BridgeClient {
     sock.setNoDelay(true);
     let buffer = "";
     let authed = false;
+    // When the hub goes away this client is done: getBridge() then finds or
+    // starts a new hub instead of handing out a dead connection forever.
+    sock.on("close", () => {
+      this.closed = true;
+      this.online = false;
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(new AxError(Codes.ATTACH_FAILED, "the bridge hub went away", { retry: "retry" }));
+      }
+      this.pending.clear();
+    });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => { sock.destroy(); reject(new AxError(Codes.ATTACH_FAILED, "hub connect/handshake timed out")); }, timeoutMs);
       sock.once("connect", () => {
@@ -316,6 +377,8 @@ export class BridgeClient {
             if (msg.t === "hello-ack" && msg.ok) {
               authed = true;
               this.online = !!msg.ext;
+              this.multi = !!msg.multi;
+              this.conns = msg.conns ?? [];
               clearTimeout(timer);
               resolve();
             } else if (msg.t === "hello-ack") {
@@ -341,15 +404,20 @@ export class BridgeClient {
         p.resolve({ ok: !!msg.ok, result: msg.result, error: msg.error });
       }
     } else if (msg.t === "evt") {
-      const event = { sessionId: String(msg.tabId), method: msg.method, params: msg.params ?? {} };
+      const event = { sessionId: String(msg.tabId), method: msg.method, params: msg.params ?? {}, conn: msg.conn };
       for (const h of this.eventHandlers) { try { h(event); } catch {} }
     } else if (msg.t === "status") {
       this.online = !!msg.ext;
+      this.conns = msg.conns ?? [];
       for (const h of this.eventHandlers) { try { h({ kind: msg.ext ? "ext-online" : "ext-offline" }); } catch {} }
     }
   }
 
-  rpc(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+  connections() {
+    return [...this.conns];
+  }
+
+  rpc(method, params, timeoutMs = RPC_TIMEOUT_MS, connId) {
     const id = "c" + ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -357,7 +425,7 @@ export class BridgeClient {
         reject(new AxError(Codes.TIMEOUT, `bridge rpc "${method}" timed out`, { retry: "retry" }));
       }, timeoutMs);
       this.pending.set(id, { resolve: (res) => resolve(res), reject, timer });
-      this.sock.write(JSON.stringify({ t: "req", id, method, params }) + "\n");
+      this.sock.write(JSON.stringify({ t: "req", id, method, params, ...(connId ? { conn: connId } : {}) }) + "\n");
     });
   }
 
@@ -366,8 +434,8 @@ export class BridgeClient {
     return () => this.eventHandlers.delete(handler);
   }
 
-  extOnline() {
-    return this.online;
+  extOnline(connId) {
+    return connId ? this.conns.includes(connId) : this.online;
   }
 
   close() {
@@ -378,9 +446,9 @@ export class BridgeClient {
     this.online = false;
   }
 
-  async waitExt(timeoutMs = 20_000) {
+  async waitExt(timeoutMs = 20_000, connId) {
     const t0 = Date.now();
-    while (!this.online) {
+    while (!this.extOnline(connId)) {
       if (Date.now() - t0 > timeoutMs) throw offlineError();
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -392,6 +460,8 @@ let cachedBridge = null;
 
 /** Get the bridge: an external hub if one is alive, else start one here. */
 export async function getBridge() {
+  // A client whose hub went away is useless: find or start a hub again.
+  if (cachedBridge?.closed) cachedBridge = null;
   if (cachedBridge) return cachedBridge;
   const info = readInfo();
   if (info && info.port && info.token && info.pid && pidAlive(info.pid) && info.pid !== process.pid) {

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 13px system-ui, sans-serif; width: 240px; margin: 12px; }
+  #status { margin: 0 0 10px; font-weight: 600; }
+  label { display: block; margin-bottom: 4px; }
+  input { width: 100%; box-sizing: border-box; margin-bottom: 8px; padding: 4px; }
+  button { margin-right: 6px; padding: 4px 10px; }
+  #error { color: #c0392b; }
+</style>
+</head>
+<body>
+  <p id="status">Checking…</p>
+  <form id="rename">
+    <label for="name">Connection name</label>
+    <input id="name" maxlength="60" autocomplete="off">
+    <button type="submit">Rename</button>
+    <button type="button" id="toggle">Disconnect</button>
+  </form>
+  <p id="error"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

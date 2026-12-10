@@ -1124,6 +1124,11 @@ export class MacDriver {
       await this.click({ x: out.center[0], y: out.center[1] });
       return { action_sent: "sent", via: "coordinate-fallback (AXPress refused)", ref };
     }
+    if (!fallbackToCoords && Array.isArray(out.center)) {
+      throw new AxError(Codes.DESKTOP_OP_FAILED,
+        `AXPress refused for "${ref}" and the coordinate fallback is off (it moves the pointer, so background mode disables it)`,
+        { hint: `If the user allows taking over the screen, retry with background:false. Element actions: ${(out.actions ?? []).join(", ") || "none reported"}.`, retry: "never" });
+    }
     throw new AxError(Codes.DESKTOP_OP_FAILED,
       `AXPress refused for "${ref}" and no bounds for a coordinate fallback`,
       { hint: `Element actions: ${(out.actions ?? []).join(", ") || "none reported"}. Use ax_read to re-observe.`, retry: "retry" });

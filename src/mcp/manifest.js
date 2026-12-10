@@ -81,6 +81,8 @@ export function browserTools() {
   return tools;
 }
 
+const FOREGROUND_TOOLS = new Set(["click", "type", "press", "scroll", "drag", "activate", "ax_click", "ax_action"].map((n) => `ax_desktop_${n}`));
+
 /** Desktop tools — only when a driver exists for this platform.
  *  AX-structure tools mount additionally when the driver exposes the
  *  AX layer (Windows UIA+MSAA, macOS System Events, Linux AT-SPI). */
@@ -316,6 +318,10 @@ export function desktopTools(driverAvailable, axCapable = false, axActionsCapabl
       _op: "ax_action",
     }] : [])] : []),
   ];
+  for (const tool of tools) {
+    if (!FOREGROUND_TOOLS.has(tool.name)) continue;
+    tool.inputSchema.properties.background = { type: "boolean", description: "Default true. This action may need the app in front: pass false only when the user allows taking over the screen." };
+  }
   return tools;
 }
 

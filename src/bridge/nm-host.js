@@ -37,7 +37,22 @@ const sock = net.connect(info.port, "127.0.0.1");
 sock.setNoDelay(true);
 let hubBuf = "";
 
+// The hub must answer the hello. Without that this host would relay into
+// nothing forever while Chrome shows the extension as attached: a stale
+// bridge.json whose port is now closed, or a TCP self-connect (dialing a dead
+// loopback port in the ephemeral range can connect a socket to itself on
+// Windows). Exiting lets the extension redial, which spawns a fresh host that
+// reads the current bridge.json.
+const HELLO_ACK_MS = 5000;
+let acked = false;
+const ackTimer = setTimeout(() => {
+  if (!acked) die(`the hub at port ${info.port} did not answer — exiting so the extension redials`);
+}, HELLO_ACK_MS);
+
 sock.on("connect", () => {
+  if (sock.localPort === sock.remotePort) {
+    die(`connected to itself on port ${info.port} (no hub listening) — exiting so the extension redials`);
+  }
   // Authenticated hello first; then pure relay.
   sock.write(JSON.stringify({ t: "hello", role: "extension-host", token: info.token }) + "\n");
 });
@@ -49,6 +64,15 @@ sock.on("data", (d) => {
     const line = hubBuf.slice(0, i).trim();
     hubBuf = hubBuf.slice(i + 1);
     if (!line) continue;
+    if (!acked) {
+      let msg = null;
+      try { msg = JSON.parse(line); } catch {}
+      if (msg && msg.t === "hello-ack") {
+        if (!msg.ok) die(`the hub refused the hello: ${msg.error ?? "unknown"}`);
+        acked = true;
+        clearTimeout(ackTimer);
+      }
+    }
     if (process.env.AXUSE_BRIDGE_DEBUG) {
       process.stderr.write(`[axuse:nm-host] hub→ ${line.slice(0, 300)}\n`);
     }
@@ -91,7 +115,7 @@ process.stdin.on("data", (d) => {
     }
     // The extension's own hello becomes ext-hello for the hub/backend.
     if (msg && msg.t === "hello") {
-      msg = { t: "ext-hello", ext: msg.ext, ua: msg.ua };
+      msg = { t: "ext-hello", ext: msg.ext, ua: msg.ua, id: msg.id };
     }
     sock.write(JSON.stringify(msg) + "\n");
   }

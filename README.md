@@ -20,6 +20,34 @@ agent, paste the [install prompt](https://ax-use.com/install.md) and the
 agent sets axuse up for you. See the
 [non-developer guide](docs/non-developer-onboarding.md).
 
+## Several browsers and profiles
+
+Load the axuse extension in as many browsers and profiles as you like (Chrome,
+Edge, several of each). They stay connected together through one MCP server.
+
+- Ask your agent to "add my Edge profile to axuse" (`ax_profiles {op:"add"}`),
+  then approve the extension in that profile. No restart is needed.
+- Say which one to use (`ax_open {profile:"Work"}`). Without a name axuse uses
+  the default: the first profile connected, until you change it.
+- If the profile you asked for is not connected, the call fails. axuse does not
+  use another account instead.
+- Rename or disconnect a profile from the extension's toolbar popup.
+
+Updating from extension 1.1: reload the extension once in each browser.
+
+## Background by default
+
+axuse works without taking your focus: new tabs open behind the one you are on,
+and a browser it launches stays off-screen (minimized on macOS). On macOS the
+browser can still come to the front when a page opens a tab or popup of its own.
+Say "show me" (`background:false`)
+to watch, or set `AXUSE_WINDOW_MODE=foreground` to make that the default.
+
+Desktop apps: accessibility actions (`ax_desktop_ax_click`, `ax_desktop_ax_set`)
+run in the background where the app allows it. Real mouse and keyboard input
+cannot, so it is refused until the call passes `background:false`. Some sites
+can tell a window is off-screen or minimized; use the foreground for those.
+
 ## Three ways to let an agent work for you
 
 One install, three surfaces. In all three the agent reads the screen as **text from the accessibility tree**, not as a screenshot it has to interpret, so it is faster, cheaper and less likely to misclick.

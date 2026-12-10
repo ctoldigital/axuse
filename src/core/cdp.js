@@ -384,7 +384,7 @@ export class BrowserHandle {
    *  philosophy); headless is opt-in for servers and tests.
    *  `userDataDir` (plugin prerequisite A2, session-vault): reuse a PERSISTENT
    *  profile — not deleted on dispose, only swept by nobody but the owner. */
-  static async launch({ executablePath, headless = false, extraArgs = [], userDataDir, profileRoot: profileRootOverride, proxy, proxyBypass, timezone, lang } = {}) {
+  static async launch({ executablePath, background = false, headless = false, extraArgs = [], userDataDir, profileRoot: profileRootOverride, proxy, proxyBypass, timezone, lang } = {}) {
     const exe = executablePath || locateBrowser();
     if (!exe) {
       throw new AxError(Codes.LAUNCH_FAILED,
@@ -425,6 +425,15 @@ export class BrowserHandle {
       "--remote-allow-origins=*", // modern Chrome rejects unknown ws Origins
     ];
     if (headless) args.push("--headless");
+    // Background on macOS: the window server pulls an off-screen window back
+    // into view and a startup window activates the app. So open no window
+    // here; createTab makes each one unfocused and minimized, which keeps
+    // rendering, input and screenshots working (measured, Chrome 160).
+    else if (background && process.platform === "darwin") args.push("--no-startup-window");
+    // Elsewhere: a real, rendering window parked off-screen. Minimizing it
+    // instead would stall screenshots. (A virtual display is already unseen,
+    // and its own window position below wins.)
+    else if (background) args.push("--window-position=-32000,-32000");
     // Per-instance egress (fleet lane): one browser through one proxy.
     // Credentials never ride in --proxy-server (Chrome ignores them there);
     // they are answered over CDP Fetch.authRequired at attach time.
@@ -591,6 +600,7 @@ export class BrowserHandle {
     h.userDataDir = dir;
     h.ephemeral = !persistent; // persistent (A2) profiles are never deleted on dispose
     h.launched = true;
+    h.headless = headless;
     if (proxySpec?.username) h.proxyAuth = { username: proxySpec.username, password: proxySpec.password ?? "" };
     // The persona this instance carries (facts for solver results + posture).
     if (personaTz || personaLang) h.persona = { ...(personaTz ? { timezone: personaTz } : {}), ...(personaLang ? { lang: personaLang } : {}) };
@@ -646,8 +656,23 @@ export class BrowserHandle {
     return this.conn.send("Page.bringToFront", {}, sessionId);
   }
 
-  async createTab(url = "about:blank", { autoAttach = true } = {}) {
-    const { targetId } = await this.conn.send("Target.createTarget", { url });
+  async minimizeWindow(targetId) {
+    const { windowId } = await this.conn.send("Browser.getWindowForTarget", { targetId });
+    await this.conn.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } });
+  }
+
+  async createTab(url = "about:blank", { autoAttach = true, background = false } = {}) {
+    // Only matters in a browser the user is looking at (cdp_url); in a launched
+    // one the window is already off-screen and a background tab can stall.
+    // macOS has no off-screen: each background tab gets its own minimized
+    // window, so it is the active tab there and nothing comes forward.
+    const minimize = background && this.launched && !this.headless && process.platform === "darwin";
+    const { targetId } = await this.conn.send("Target.createTarget", {
+      url,
+      ...(background && (!this.launched || minimize) ? { background: true } : {}),
+      ...(minimize ? { newWindow: true } : {}),
+    });
+    if (minimize) await this.minimizeWindow(targetId);
     const attached = await this.attachTab(targetId, { autoAttach });
     // Close the STARTUP pages recorded at launch — and only those. They
     // predate every controller tab, so this can never touch a live tab
