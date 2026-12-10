@@ -568,6 +568,7 @@ test("macOS pointer timing is inserted between events and validated", async () =
   await assert.rejects(() => d.click({ x: 1, y: 2, interval_ms: -1 }), (e) => e.code === "COMMAND_REJECTED");
   await assert.rejects(() => d.drag({ from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, steps: 200, interval_ms: 100 }), (e) => e.code === "COMMAND_REJECTED");
 });
+
 test("Windows pointer timing is passed through, paced and validated", { skip: !isWindows }, async (t) => {
   // Passive: op() is stubbed so no input is synthesized; timing is asserted
   // from the recorded op stream and the wall clock the sleeps account for.
